@@ -1,7 +1,11 @@
-name: Build darwinite
+name: Build & Release darwinite
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "v*"
   pull_request:
 
 jobs:
@@ -22,11 +26,22 @@ jobs:
       - name: Build darwinite-host (release)
         run: cargo build --release -p darwinite-host
 
-      - name: Upload Windows binary
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/dist-windows | Out-Null
+          Copy-Item target/x86_64-pc-windows-gnu/release/darwinite.exe target/dist-windows/darwinite.exe
+          Copy-Item README.md target/dist-windows/README.md
+          Copy-Item LICENSE target/dist-windows/LICENSE
+          Compress-Archive -Path target/dist-windows/* -DestinationPath target/darwinite-windows-x86_64.zip -Force
+
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: darwinite-windows-x86_64
-          path: target/x86_64-pc-windows-gnu/release/darwinite.exe
+          path: |
+            target/x86_64-pc-windows-gnu/release/darwinite.exe
+            target/darwinite-windows-x86_64.zip
 
   build-macos:
     name: Build macOS Guest Daemon (Universal Bundle)
@@ -58,10 +73,36 @@ jobs:
           cp scripts/install-guest.command target/darwinite-macos-universal/install-guest.command
           chmod +x target/darwinite-macos-universal/install-guest.command
           cp com.darwinite.guest.plist target/darwinite-macos-universal/com.darwinite.guest.plist
+          cp README.md target/darwinite-macos-universal/README.md
+          cp LICENSE target/darwinite-macos-universal/LICENSE
+          tar -czf target/darwinite-macos-universal.tar.gz -C target darwinite-macos-universal
           file target/darwinite-macos-universal/darwinited
 
       - name: Upload macOS universal bundle
         uses: actions/upload-artifact@v4
         with:
           name: darwinite-macos-universal
-          path: target/darwinite-macos-universal
+          path: |
+            target/darwinite-macos-universal
+            target/darwinite-macos-universal.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/darwinite-windows-x86_64/darwinite.exe
+            dist/darwinite-windows-x86_64/darwinite-windows-x86_64.zip
+            dist/darwinite-macos-universal/darwinite-macos-universal.tar.gz
