@@ -50,19 +50,27 @@ pub struct StatusSnapshot {
 /// Local WSM API exposure and IPC hardening status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsmSecurityStatus {
+    pub hardened_daemon_running: bool,
     pub wsmd_running: bool,
     pub wsmd_port_exposed: bool,
     pub ipc_token_present: bool,
     pub firewall_blocking_browser: Option<bool>,
 }
 
-/// Check whether WSM's unauthenticated `127.0.0.1:17421` (`wsmd.exe`) local API is exposed,
-/// whether the Windows Firewall blocks browser access, and whether `darwinite` IPC token exists.
+/// Check whether our hardened Rust `wsm-daemon` is active, or whether WSM's
+/// unauthenticated `127.0.0.1:17421` (`wsmd.exe`) local API is exposed.
 pub fn check_wsm_api_exposure() -> WsmSecurityStatus {
     let mut sys = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
     );
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+
+    let hardened_daemon_running = sys.processes().values().any(|p| {
+        p.name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("wsm-daemon")
+    });
 
     let wsmd_running = sys.processes().values().any(|p| {
         p.name()
@@ -94,6 +102,7 @@ pub fn check_wsm_api_exposure() -> WsmSecurityStatus {
         .map(|out| out.status.success());
 
     WsmSecurityStatus {
+        hardened_daemon_running,
         wsmd_running,
         wsmd_port_exposed,
         ipc_token_present,
@@ -246,22 +255,39 @@ pub fn cmd_init(addr: &str, transport: TransportMode) -> Result<()> {
     Ok(())
 }
 
-/// Launch WSM in the background if not already running and wait up to 8s for `darwinited`.
-/// Returns a user-facing status message and finishes cleanly even if `darwinited` is not
-/// installed in the guest yet.
+/// Launch the hardened Rust `wsm-daemon` (preferred if installed alongside `darwinite.exe`)
+/// or the installed WSM executable in the background, then wait up to 6s for `darwinited`.
 pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
     let existing = find_running_wsm_processes();
     if existing.is_empty() {
-        let exe = find_wsm_executable().context(
-            "WSM installation not found under %LOCALAPPDATA%\\Programs\\WSM\\. Run `darwinite init` first.",
-        )?;
-        println!("Starting WSM in the background: {}", exe.display());
-        Command::new(&exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("failed to launch WSM executable: {}", exe.display()))?;
+        if let Some(daemon_exe) = find_hardened_wsm_daemon() {
+            let token = ensure_auth_token()?;
+            let wsm_root = env::var_os("LOCALAPPDATA")
+                .map(|la| PathBuf::from(la).join("WSM"))
+                .unwrap_or_else(|| PathBuf::from("."));
+            println!("Starting hardened Rust wsm-daemon: {}", daemon_exe.display());
+            let mut cmd = Command::new(&daemon_exe);
+            cmd.env("WSM_DAEMON_TOKEN", &token)
+                .env("WSM_ROOT", &wsm_root)
+                .env("WSM_DAEMON_PORT", "17421")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::configure_background_command(&mut cmd);
+            cmd.spawn()
+                .with_context(|| format!("failed to launch wsm-daemon: {}", daemon_exe.display()))?;
+        } else {
+            let exe = find_wsm_executable().context(
+                "WSM installation not found under %LOCALAPPDATA%\\Programs\\WSM\\. Run `darwinite init` first.",
+            )?;
+            println!("Starting WSM in the background: {}", exe.display());
+            Command::new(&exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to launch WSM executable: {}", exe.display()))?;
+        }
     } else {
         println!(
             "WSM is already running ({} process(es) active).",
@@ -407,6 +433,37 @@ fn find_largest_runtime_image(dir: &Path, depth: u8) -> Option<u64> {
     }
     best
 }
+/// Locate the hardened Rust `wsm-daemon.exe` installed alongside `darwinite.exe`
+/// or in `%USERPROFILE%\.darwinite\bin\wsm-daemon.exe`.
+pub fn find_hardened_wsm_daemon() -> Option<PathBuf> {
+    let daemon_name = if cfg!(windows) {
+        "wsm-daemon.exe"
+    } else {
+        "wsm-daemon"
+    };
+
+    if let Ok(cur) = env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let candidate = dir.join(daemon_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let candidate = PathBuf::from(home)
+            .join(".darwinite")
+            .join("bin")
+            .join(daemon_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
 /// Locate the installed WSM executable via `%LOCALAPPDATA%\Programs\WSM\` or Uninstall registry keys.
 pub fn find_wsm_executable() -> Option<PathBuf> {
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {

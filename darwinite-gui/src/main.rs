@@ -719,9 +719,39 @@ impl eframe::App for DarwiniteApp {
                 ui.add_space(6.0);
             }
 
-            // 0b. WSM Security Shield Warning Banner
+            // 0b. WSM Security Shield Banner
             if let Some(sec) = self.security_status.clone() {
-                if sec.wsmd_port_exposed || sec.wsmd_running {
+                if sec.hardened_daemon_running {
+                    let banner_width = ui.available_width();
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(20, 48, 36))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(34, 197, 94)))
+                        .rounding(8.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width((banner_width - 24.0).max(120.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "[OK] WSM Security Shield: Hardened Rust Engine Active (Zero CORS / Token-Locked)",
+                                    )
+                                    .color(egui::Color32::from_rgb(187, 247, 208))
+                                    .strong(),
+                                );
+                                let token_label = if sec.ipc_token_present {
+                                    "IPC Token: Present"
+                                } else {
+                                    "IPC Token: Missing"
+                                };
+                                ui.label(
+                                    egui::RichText::new(token_label)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(167, 243, 208)),
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                } else if sec.wsmd_port_exposed || sec.wsmd_running {
                     let banner_width = ui.available_width();
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(56, 28, 28))

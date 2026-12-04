@@ -19,3 +19,5 @@ serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
 ureq = { version = "2", features = ["json"] }
+wsm-daemon = { path = "../engine/wsm-daemon" }
+wsm-security = { path = "../engine/wsm-security" }

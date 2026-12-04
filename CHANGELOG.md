@@ -2,6 +2,12 @@
 
 All notable changes to **darwinite** are documented in this file.
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- Unified all 6 pure-Rust WSM engine crates (`engine/wsm-proto`, `engine/wsm-security`, `engine/wsm-webdav`, `engine/wsm-vm`, `engine/wsm-daemon`, `engine/wsm-bridge`) into the single 10-crate root Cargo workspace.
+- Integrated hardened `wsm-daemon.exe` (bearer-token auth, strict `Host` validation, zero wildcard CORS) into `darwinite-host` (`start_wsm` / `check_wsm_api_exposure`), `darwinite-gui` (**WSM Security Shield**), `scripts/install-host.ps1`, `scripts/darwinite.iss`, and `.github/workflows/build.yml`.
+
 ## [0.2.2] - 2026-12-04
 
 ### Added

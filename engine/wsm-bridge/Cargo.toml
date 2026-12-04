@@ -1,0 +1,8 @@
+[package]
+name = "wsm-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wsm-proto = { path = "../wsm-proto" }
+wsm-security = { path = "../wsm-security" }

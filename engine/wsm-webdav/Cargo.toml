@@ -1,0 +1,7 @@
+[package]
+name = "wsm-webdav"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wsm-security = { path = "../wsm-security" }

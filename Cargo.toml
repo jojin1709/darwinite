@@ -5,10 +5,16 @@ members = [
     "darwinite-host",
     "darwinite-guest",
     "darwinite-gui",
+    "engine/wsm-proto",
+    "engine/wsm-security",
+    "engine/wsm-webdav",
+    "engine/wsm-vm",
+    "engine/wsm-daemon",
+    "engine/wsm-bridge",
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 license-file = "LICENSE"
 authors = ["JOJIN JOHN"]

@@ -1,0 +1,10 @@
+[package]
+name = "wsm-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wsm-proto = { path = "../wsm-proto" }
+wsm-security = { path = "../wsm-security" }
+wsm-vm = { path = "../wsm-vm" }
+wsm-webdav = { path = "../wsm-webdav" }

@@ -56,10 +56,16 @@ flowchart LR
 
 | Crate | Responsibility |
 | --- | --- |
-| [`darwinite-proto`](darwinite-proto) | Shared newline-delimited JSON protocol (`GuestCommand`, `GuestResponse`) and framing helpers. |
-| [`darwinite-host`](darwinite-host) | Shared Windows host library + `darwinite.exe` CLI (`clap` v4, `sysinfo`, path translation, dual-transport IPC, GPU diagnostics, and `ureq` WSM updater). |
+| [`darwinite-proto`](darwinite-proto) | Shared newline-delimited JSON protocol (`GuestCommand`, `GuestEnvelope`, `GuestResponse`) and constant-time token helpers. |
+| [`darwinite-host`](darwinite-host) | Shared Windows host library + `darwinite.exe` CLI (`clap` v4, `sysinfo`, path translation, dual-transport IPC, GPU diagnostics, and `ureq` updater). |
 | [`darwinite-gui`](darwinite-gui) | Pure-Rust native Windows desktop GUI (`darwinite-gui.exe`) built with `eframe` / `egui` and `rfd` sharing `darwinite-host` directly. |
-| [`darwinite-guest`](darwinite-guest) | Lightweight macOS daemon (`darwinited`) running a TCP listener (`0.0.0.0:49221`) and background shared-folder IPC watcher. |
+| [`darwinite-guest`](darwinite-guest) | Lightweight macOS daemon (`darwinited`) running a token-authenticated TCP listener (`0.0.0.0:49221`) and background shared-folder IPC watcher. |
+| [`engine/wsm-proto`](engine/wsm-proto) | Core WSM configuration, VM profiles, and protocol definitions. |
+| [`engine/wsm-security`](engine/wsm-security) | Path traversal prevention, Windows DOS device filtering, bundle-ID sanitization, safe URL decoding, and constant-time auth. |
+| [`engine/wsm-webdav`](engine/wsm-webdav) | Hardened pure-Rust WebDAV server for Windows ↔ macOS shared folder mounting. |
+| [`engine/wsm-vm`](engine/wsm-vm) | QEMU / AppleHV VM lifecycle & argument builder. |
+| [`engine/wsm-daemon`](engine/wsm-daemon) | Hardened HTTP control daemon (`wsm-daemon.exe`) with bearer-token auth, strict `Host` validation, and zero wildcard CORS. |
+| [`engine/wsm-bridge`](engine/wsm-bridge) | Host-guest app & clipboard bridge primitives. |
 
 ---
 
@@ -122,7 +128,7 @@ Global options: `--transport <auto|tcp|fs>` (`DARWINITE_TRANSPORT`), `--addr <HO
 
 Every push and pull request runs [.github/workflows/build.yml](.github/workflows/build.yml) and uploads:
 
-- **`darwinite-windows-x86_64`**: `darwinite-Setup.exe` (Inno Setup installer), `darwinite-gui.exe`, `darwinite.exe`, and `darwinite-windows-x86_64.zip` built on `windows-latest`.
+- **`darwinite-windows-x86_64`**: `darwinite-Setup.exe` (Inno Setup installer), `darwinite-gui.exe`, `darwinite.exe`, `wsm-daemon.exe`, and `darwinite-windows-x86_64.zip` built on `windows-latest`.
 - **`darwinite-macos-universal`**: Ready-to-install bundle (`darwinited` universal binary for `x86_64` + `aarch64` via `lipo`, `install-guest.command`, and `com.darwinite.guest.plist`) built on `macos-latest`.
 
 ---

@@ -3,8 +3,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
-    Write-Host "Building darwinite.exe and darwinite-gui.exe (release)..."
-    cargo +stable-x86_64-pc-windows-gnu build --release -p darwinite-host -p darwinite-gui
+    Write-Host "Building darwinite.exe, darwinite-gui.exe, and wsm-daemon.exe (release)..."
+    cargo +stable-x86_64-pc-windows-gnu build --release -p darwinite-host -p darwinite-gui -p wsm-daemon
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -12,19 +12,24 @@ try {
     $ReleaseDir = Join-Path $RepoRoot "target\x86_64-pc-windows-gnu\release"
     $SourceCli = Join-Path $ReleaseDir "darwinite.exe"
     $SourceGui = Join-Path $ReleaseDir "darwinite-gui.exe"
+    $SourceDaemon = Join-Path $ReleaseDir "wsm-daemon.exe"
 
     if (-not (Test-Path $SourceCli)) { throw "Expected binary not found at $SourceCli" }
     if (-not (Test-Path $SourceGui)) { throw "Expected binary not found at $SourceGui" }
+    if (-not (Test-Path $SourceDaemon)) { throw "Expected binary not found at $SourceDaemon" }
 
     $InstallDir = Join-Path $env:USERPROFILE ".darwinite\bin"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
     $TargetCli = Join-Path $InstallDir "darwinite.exe"
     $TargetGui = Join-Path $InstallDir "darwinite-gui.exe"
+    $TargetDaemon = Join-Path $InstallDir "wsm-daemon.exe"
     Copy-Item -Force $SourceCli $TargetCli
     Copy-Item -Force $SourceGui $TargetGui
+    Copy-Item -Force $SourceDaemon $TargetDaemon
     Write-Host "Installed darwinite.exe     -> $TargetCli"
     Write-Host "Installed darwinite-gui.exe -> $TargetGui"
+    Write-Host "Installed wsm-daemon.exe    -> $TargetDaemon"
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathEntries = @()
