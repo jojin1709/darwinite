@@ -61,13 +61,13 @@ flowchart LR
 
 ### 1. Install `darwinite` on Windows (Host)
 
-Run the one-click PowerShell installer to build `darwinite.exe` in release mode, copy it to `%USERPROFILE%\.darwinite\bin\darwinite.exe`, and add it to your User `PATH`:
+Download **`darwinite-Setup.exe`** (Inno Setup installer, automatically adds `darwinite` to your User `PATH`) or **`darwinite-windows-x86_64.zip`** from **[GitHub Releases](https://github.com/jojin1709/darwinite/releases/latest)**.
+
+Or build from source with the one-click PowerShell installer:
 
 ```powershell
 .\scripts\install-host.ps1
 ```
-
-Or download `darwinite.exe` from the **`darwinite-windows-x86_64`** artifact in [GitHub Actions](https://github.com/jojin1709/darwinite/actions/workflows/build.yml).
 
 ### 2. Install `darwinited` on macOS (Guest)
 
