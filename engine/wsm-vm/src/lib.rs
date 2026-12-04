@@ -4,7 +4,12 @@
 //! and single-`recv` TCP QMP client in `src/wsm-core/src/vm_manager.cpp` and
 //! `src/wsm-core/src/qmp_unix.cpp`.
 
+pub mod provisioner;
+
+use serde::{Deserialize, Serialize};
+use std::env;
 use std::fmt;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -38,16 +43,70 @@ impl From<std::io::Error> for VmError {
     }
 }
 
+/// Persistent VM hardware configuration stored in `%USERPROFILE%\.darwinite\vm_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmHardwareConfig {
+    pub cpu_cores: u32,
+    pub ram_gb: u32,
+    pub enable_whpx: bool,
+}
+
+impl Default for VmHardwareConfig {
+    fn default() -> Self {
+        Self {
+            cpu_cores: 4,
+            ram_gb: 8,
+            enable_whpx: true,
+        }
+    }
+}
+
+impl VmHardwareConfig {
+    pub fn config_path() -> Option<PathBuf> {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(".darwinite").join("vm_config.json"))
+    }
+
+    pub fn load_or_default() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), VmError> {
+        let Some(path) = Self::config_path() else {
+            return Err(VmError::InvalidConfig(
+                "USERPROFILE/HOME is not set".to_string(),
+            ));
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| VmError::InvalidConfig(e.to_string()))?;
+        fs::write(&path, json)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub qemu_binary: PathBuf,
     pub name: String,
     pub memory_mb: u32,
     pub cpu_cores: u32,
+    pub enable_whpx: bool,
     pub ovmf_code_path: PathBuf,
     pub ovmf_vars_path: PathBuf,
     pub opencore_disk: PathBuf,
+    pub opencore_efi_dir: Option<PathBuf>,
     pub system_disk: PathBuf,
+    pub recovery_dmg: Option<PathBuf>,
     pub qmp_port: u16,
     pub ssh_port: u16,
     pub vnc_port: Option<u16>,
@@ -85,33 +144,77 @@ pub fn build_qemu_args(cfg: &VmConfig) -> Result<Vec<String>, VmError> {
 
     let ovmf_code = qemu_opt_escape(&cfg.ovmf_code_path.to_string_lossy())?;
     let ovmf_vars = qemu_opt_escape(&cfg.ovmf_vars_path.to_string_lossy())?;
-    let oc_disk = qemu_opt_escape(&cfg.opencore_disk.to_string_lossy())?;
     let sys_disk = qemu_opt_escape(&cfg.system_disk.to_string_lossy())?;
+
+    let oc_drive_spec = if let Some(efi_dir) = &cfg.opencore_efi_dir {
+        let escaped_dir = qemu_opt_escape(&efi_dir.to_string_lossy())?;
+        format!("id=OpenCoreBoot,if=none,format=raw,media=disk,file=fat:rw:{escaped_dir}")
+    } else {
+        let oc_disk = qemu_opt_escape(&cfg.opencore_disk.to_string_lossy())?;
+        format!("id=OpenCoreBoot,if=none,format=raw,file={oc_disk}")
+    };
+
+    let accel_arg = if cfg.enable_whpx {
+        "whpx,kernel-irqchip=off"
+    } else {
+        "tcg"
+    };
+
+    let ram_arg = if cfg.memory_mb % 1024 == 0 {
+        format!("{}G", cfg.memory_mb / 1024)
+    } else {
+        cfg.memory_mb.to_string()
+    };
 
     let mut args = vec![
         "-name".to_string(),
         cfg.name.clone(),
         "-machine".to_string(),
-        "q35,accel=whpx,kernel-irqchip=off".to_string(),
+        "q35".to_string(),
+        "-accel".to_string(),
+        accel_arg.to_string(),
+        "-cpu".to_string(),
+        "Penryn,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on".to_string(),
         "-m".to_string(),
-        cfg.memory_mb.to_string(),
+        ram_arg,
         "-smp".to_string(),
         cfg.cpu_cores.to_string(),
         "-drive".to_string(),
         format!("if=pflash,format=raw,readonly=on,file={ovmf_code}"),
         "-drive".to_string(),
         format!("if=pflash,format=raw,file={ovmf_vars}"),
+        "-device".to_string(),
+        "ich9-ahci,id=sata".to_string(),
         "-drive".to_string(),
-        format!("id=OpenCoreBoot,if=none,format=raw,file={oc_disk}"),
+        oc_drive_spec,
+        "-device".to_string(),
+        "ide-hd,bus=sata.0,drive=OpenCoreBoot".to_string(),
         "-drive".to_string(),
         format!("id=MacHDD,if=none,format=qcow2,file={sys_disk}"),
+        "-device".to_string(),
+        "ide-hd,bus=sata.1,drive=MacHDD".to_string(),
         "-netdev".to_string(),
-        format!("user,id=net0,hostfwd=tcp:127.0.0.1:{}-:22", cfg.ssh_port),
+        format!(
+            "user,id=net0,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:49221-:49221",
+            cfg.ssh_port
+        ),
         "-device".to_string(),
         "virtio-net-pci,netdev=net0".to_string(),
         "-qmp".to_string(),
         format!("tcp:127.0.0.1:{},server,nowait", cfg.qmp_port),
     ];
+
+    if let Some(dmg) = &cfg.recovery_dmg {
+        if dmg.is_file() {
+            let escaped_dmg = qemu_opt_escape(&dmg.to_string_lossy())?;
+            args.push("-drive".to_string());
+            args.push(format!(
+                "id=MacRecovery,if=none,format=raw,readonly=on,file={escaped_dmg}"
+            ));
+            args.push("-device".to_string());
+            args.push("ide-hd,bus=sata.2,drive=MacRecovery".to_string());
+        }
+    }
 
     if cfg.headless {
         args.push("-display".into());
@@ -228,12 +331,15 @@ mod tests {
         let cfg = VmConfig {
             qemu_binary: PathBuf::from("C:\\WSM\\qemu-system-x86_64.exe"),
             name: "wsm-default".into(),
-            memory_mb: 4096,
+            memory_mb: 8192,
             cpu_cores: 4,
+            enable_whpx: true,
             ovmf_code_path: PathBuf::from("C:\\WSM\\OVMF_CODE.fd"),
             ovmf_vars_path: PathBuf::from("C:\\WSM\\OVMF_VARS.fd"),
             opencore_disk: PathBuf::from("C:\\WSM\\OpenCore,v1.img"),
+            opencore_efi_dir: None,
             system_disk: PathBuf::from("C:\\WSM\\macOS.qcow2"),
+            recovery_dmg: None,
             qmp_port: 4444,
             ssh_port: 2222,
             vnc_port: Some(0),
@@ -241,6 +347,35 @@ mod tests {
         };
         let args = build_qemu_args(&cfg).unwrap();
         assert!(args.iter().any(|a| a.contains("OpenCore,,v1.img")));
+        assert!(args.iter().any(|a| a == "whpx,kernel-irqchip=off"));
+        assert!(args.iter().any(|a| a == "8G"));
+    }
+
+    #[test]
+    fn qemu_args_use_fat_rw_for_opencore_efi_dir() {
+        let cfg = VmConfig {
+            qemu_binary: PathBuf::from("C:\\WSM\\qemu-system-x86_64.exe"),
+            name: "darwinite-macos".into(),
+            memory_mb: 16384,
+            cpu_cores: 8,
+            enable_whpx: false,
+            ovmf_code_path: PathBuf::from("C:\\WSM\\OVMF_CODE.fd"),
+            ovmf_vars_path: PathBuf::from("C:\\WSM\\OVMF_VARS.fd"),
+            opencore_disk: PathBuf::from("C:\\WSM\\unused.qcow2"),
+            opencore_efi_dir: Some(PathBuf::from("C:\\WSM\\opencore-efi")),
+            system_disk: PathBuf::from("C:\\WSM\\macOS.qcow2"),
+            recovery_dmg: None,
+            qmp_port: 4444,
+            ssh_port: 2222,
+            vnc_port: None,
+            headless: false,
+        };
+        let args = build_qemu_args(&cfg).unwrap();
+        assert!(args
+            .iter()
+            .any(|a| a.contains("file=fat:rw:C:\\WSM\\opencore-efi")));
+        assert!(args.iter().any(|a| a == "tcg"));
+        assert!(args.iter().any(|a| a == "16G"));
     }
 
     #[test]

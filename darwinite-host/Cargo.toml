@@ -21,3 +21,5 @@ sysinfo.workspace = true
 ureq = { version = "2", features = ["json"] }
 wsm-daemon = { path = "../engine/wsm-daemon" }
 wsm-security = { path = "../engine/wsm-security" }
+wsm-vm = { path = "../engine/wsm-vm" }
+wsm-webdav = { path = "../engine/wsm-webdav" }

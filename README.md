@@ -33,7 +33,7 @@
 
 ## Why darwinite
 
-- **100% Pure Rust** — Zero Tauri, Electron, WebView2, or JavaScript/HTML overhead; fast native binaries on both Windows (`darwinite.exe`) and macOS (`darwinited`).
+- **100% Standalone Pure-Rust Runtime** — Provisions QEMU, OpenCore (`fat:rw:` virtual drive + `Lilu.kext` + `VirtualSMC.kext` + `MacPro7,1` `config.plist`), EDK2 UEFI firmware, and official Apple `osrecovery` macOS images directly into `%LOCALAPPDATA%\darwinite\runtime\`, with configurable **CPU Cores (2–16)**, **RAM (4–32 GB)**, **WHPX** acceleration, and auto-started `wsm-webdav`.
 - **Dual-Transport IPC (`auto`)** — Tries TCP (`127.0.0.1:49221`, `300ms` timeout) first and automatically falls back to zero-config shared-folder file-drop IPC (`%USERPROFILE%\.darwinite\ipc\` ↔ `~/Windows/C/Users/*/.darwinite/ipc/`) when port forwarding isn't configured.
 - **Solves WSM's Missing Menu Bar** — Inspects the active macOS app's top menu bar (`darwinite menu`) and triggers any menu item (`darwinite click-menu`) using native `osascript` System Events.
 - **Seamless Windows ↔ macOS File Bridge** — Converts Windows paths (including `\\?\` extended-length prefixes) into `~/Windows/<Drive>/...` and opens Windows files directly in their default macOS apps.
@@ -63,7 +63,7 @@ flowchart LR
 | [`engine/wsm-proto`](engine/wsm-proto) | Core WSM configuration, VM profiles, and protocol definitions. |
 | [`engine/wsm-security`](engine/wsm-security) | Path traversal prevention, Windows DOS device filtering, bundle-ID sanitization, safe URL decoding, and constant-time auth. |
 | [`engine/wsm-webdav`](engine/wsm-webdav) | Hardened pure-Rust WebDAV server for Windows ↔ macOS shared folder mounting. |
-| [`engine/wsm-vm`](engine/wsm-vm) | QEMU / AppleHV VM lifecycle & argument builder. |
+| [`engine/wsm-vm`](engine/wsm-vm) | QEMU / AppleHV VM lifecycle, safe `argv` builder, QMP client, and standalone `provisioner` (QEMU + OpenCore + Apple `osrecovery`). |
 | [`engine/wsm-daemon`](engine/wsm-daemon) | Hardened HTTP control daemon (`wsm-daemon.exe`) with bearer-token auth, strict `Host` validation, and zero wildcard CORS. |
 | [`engine/wsm-bridge`](engine/wsm-bridge) | Host-guest app & clipboard bridge primitives. |
 
@@ -107,7 +107,7 @@ darwinite stop
 
 | Command | Description | Example |
 | --- | --- | --- |
-| `init` | Bootstrap WSM (downloads/runs `WSM-Setup-*.exe` if missing), initialize IPC folders, and check `darwinited` | `darwinite init` |
+| `init` | Provision standalone QEMU + OpenCore + Apple macOS Recovery into `%LOCALAPPDATA%\darwinite\runtime\`, initialize IPC, and check `darwinited` | `darwinite init` |
 | `start` | Launch WSM in the background and poll until `darwinited` responds to `Ping` | `darwinite start` |
 | `stop` | Gracefully terminate running WSM/QEMU processes to free RAM | `darwinite stop` |
 | `status` | Inspect WSM/QEMU processes (`sysinfo`), ping `darwinited`, show active transport, and check WSM updates | `darwinite status` |

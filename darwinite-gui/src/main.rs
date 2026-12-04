@@ -4,7 +4,7 @@ use darwinite_host::gpu::{self, GpuDiagnostics};
 use darwinite_host::ipc::{send_command, TransportMode};
 use darwinite_host::path::translate_win_to_mac_path;
 use darwinite_host::updater::{self, DarwiniteRelease};
-use darwinite_host::wsm::{self, GuestStatus, StatusSnapshot, WsmSecurityStatus};
+use darwinite_host::wsm::{self, GuestStatus, StatusSnapshot, VmHardwareConfig, WsmSecurityStatus};
 use darwinite_proto::{GuestCommand, GuestResponse, DEFAULT_HOST_ADDR};
 use eframe::egui;
 use std::env;
@@ -92,6 +92,7 @@ enum AppEvent {
     DarwiniteUpdateAvailable(Option<DarwiniteRelease>),
     DownloadProgress {
         gen_id: u64,
+        stage: String,
         downloaded: u64,
         total: Option<u64>,
         percent: f32,
@@ -130,9 +131,11 @@ struct DarwiniteApp {
     task_generation: u64,
 
     download_active: bool,
+    download_stage: String,
     download_progress: Option<(u64, Option<u64>, f32)>,
     download_cancel: Arc<AtomicBool>,
     macos_disk_progress: Option<(u64, u64, f32)>,
+    vm_hw: VmHardwareConfig,
 
     custom_app: String,
     active_app_name: String,
@@ -163,9 +166,11 @@ impl DarwiniteApp {
             active_task: None,
             task_generation: 0,
             download_active: false,
+            download_stage: String::new(),
             download_progress: None,
             download_cancel: Arc::new(AtomicBool::new(false)),
             macos_disk_progress: wsm::get_macos_runtime_progress(),
+            vm_hw: VmHardwareConfig::load_or_default(),
             custom_app: String::new(),
             active_app_name: String::new(),
             active_menus: Vec::new(),
@@ -261,6 +266,7 @@ impl DarwiniteApp {
                             last_ui_tick = Instant::now();
                             let _ = tx.send(AppEvent::DownloadProgress {
                                 gen_id,
+                                stage: "Darwinite Update".to_string(),
                                 downloaded,
                                 total,
                                 percent,
@@ -306,6 +312,7 @@ impl DarwiniteApp {
             return;
         }
         self.download_active = true;
+        self.download_stage = "[1/3] QEMU Engine".to_string();
         self.download_progress = Some((0, None, 0.0));
         self.download_cancel = Arc::new(AtomicBool::new(false));
         let cancel_flag = self.download_cancel.clone();
@@ -314,45 +321,43 @@ impl DarwiniteApp {
         self.spawn_task(
             ctx,
             ActiveTask::DownloadWsm,
-            "Downloading latest WSM-Setup installer from GitHub...",
+            "Provisioning standalone QEMU + OpenCore + Apple macOS Recovery...",
             move |gen_id, tx| {
                 let mut last_ui_tick = Instant::now() - Duration::from_millis(100);
-                let result = updater::download_latest_wsm_with_progress(
-                    &cancel_flag,
-                    |downloaded, total, percent| {
-                        if last_ui_tick.elapsed() >= Duration::from_millis(40) || percent >= 100.0 {
-                            last_ui_tick = Instant::now();
-                            let _ = tx.send(AppEvent::DownloadProgress {
-                                gen_id,
-                                downloaded,
-                                total,
-                                percent,
-                            });
-                            ctx_ui.request_repaint();
-                        }
-                    },
-                );
+                let mut last_logged_stage = String::new();
+                let result = wsm::provision_native_runtime(&cancel_flag, |prog| {
+                    let stage_label = format!("[{}/{}] {}", prog.step, prog.total_steps, prog.stage);
+                    if stage_label != last_logged_stage {
+                        last_logged_stage = stage_label.clone();
+                        let _ = tx.send(AppEvent::Log {
+                            gen_id,
+                            level: LogLevel::Info,
+                            text: prog.message.clone(),
+                        });
+                    }
+                    if last_ui_tick.elapsed() >= Duration::from_millis(40) || prog.percent >= 100.0 {
+                        last_ui_tick = Instant::now();
+                        let _ = tx.send(AppEvent::DownloadProgress {
+                            gen_id,
+                            stage: stage_label,
+                            downloaded: prog.downloaded,
+                            total: prog.total,
+                            percent: prog.percent,
+                        });
+                        ctx_ui.request_repaint();
+                    }
+                });
 
                 match result {
-                    Ok(installer_path) => {
+                    Ok(paths) => {
                         let _ = tx.send(AppEvent::Log {
                             gen_id,
                             level: LogLevel::Success,
                             text: format!(
-                                "Downloaded 100% -> {}. Launching installer...",
-                                installer_path.display()
+                                "Native macOS runtime provisioned at {}. Click 'Start Runtime' to boot!",
+                                paths.root.display()
                             ),
                         });
-                        if let Err(err) = Command::new(&installer_path).spawn() {
-                            let _ = tx.send(AppEvent::Log {
-                                gen_id,
-                                level: LogLevel::Error,
-                                text: format!(
-                                    "Failed to launch installer ({}): {err}",
-                                    installer_path.display()
-                                ),
-                            });
-                        }
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -364,7 +369,7 @@ impl DarwiniteApp {
                         let _ = tx.send(AppEvent::Log {
                             gen_id,
                             level,
-                            text: format!("WSM download stopped: {msg}"),
+                            text: format!("Runtime provisioning stopped: {msg}"),
                         });
                     }
                 }
@@ -433,11 +438,13 @@ impl DarwiniteApp {
                 }
                 AppEvent::DownloadProgress {
                     gen_id,
+                    stage,
                     downloaded,
                     total,
                     percent,
                 } => {
                     if gen_id == self.task_generation {
+                        self.download_stage = stage;
                         self.download_progress = Some((downloaded, total, percent));
                     }
                 }
@@ -1008,6 +1015,65 @@ impl eframe::App for DarwiniteApp {
                         self.open_guest_installer_folder();
                     }
                 });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let mut hw_changed = false;
+                    ui.label("VM Hardware:");
+                    egui::ComboBox::from_id_salt("vm_cpu_select")
+                        .selected_text(format!("CPU: {} Cores", self.vm_hw.cpu_cores))
+                        .show_ui(ui, |ui| {
+                            for cores in [2u32, 4, 6, 8, 12, 16] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.vm_hw.cpu_cores,
+                                        cores,
+                                        format!("{cores} Cores"),
+                                    )
+                                    .changed()
+                                {
+                                    hw_changed = true;
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("vm_ram_select")
+                        .selected_text(format!("RAM: {} GB", self.vm_hw.ram_gb))
+                        .show_ui(ui, |ui| {
+                            for gb in [4u32, 8, 16, 24, 32] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.vm_hw.ram_gb,
+                                        gb,
+                                        format!("{gb} GB"),
+                                    )
+                                    .changed()
+                                {
+                                    hw_changed = true;
+                                }
+                            }
+                        });
+                    if ui
+                        .checkbox(&mut self.vm_hw.enable_whpx, "WHPX Acceleration")
+                        .changed()
+                    {
+                        hw_changed = true;
+                    }
+                    if hw_changed {
+                        match self.vm_hw.save() {
+                            Ok(()) => self.push_log(
+                                LogLevel::Info,
+                                format!(
+                                    "Saved VM hardware config: {} cores, {} GB RAM, WHPX={}",
+                                    self.vm_hw.cpu_cores, self.vm_hw.ram_gb, self.vm_hw.enable_whpx
+                                ),
+                            ),
+                            Err(err) => self.push_log(
+                                LogLevel::Error,
+                                format!("Failed to save VM hardware config: {err}"),
+                            ),
+                        }
+                    }
+                });
             });
 
             // 1b. macOS Runtime Provisioner Card
@@ -1033,13 +1099,22 @@ impl eframe::App for DarwiniteApp {
                 });
 
                 if let Some((done, total, pct)) = self.download_progress {
+                    let prefix = if self.download_stage.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} - ", self.download_stage)
+                    };
                     let label = match total {
                         Some(t) if t > 0 => format!(
-                            "{pct:.1}% - {:.1} MB / {:.1} MB",
+                            "{prefix}{pct:.1}% - {:.1} MB / {:.1} MB",
                             done as f64 / 1_048_576.0,
                             t as f64 / 1_048_576.0
                         ),
-                        _ => format!("{:.1} MB downloaded...", done as f64 / 1_048_576.0),
+                        _ if done > 0 => format!(
+                            "{prefix}{:.1} MB downloaded...",
+                            done as f64 / 1_048_576.0
+                        ),
+                        _ => format!("{prefix}{pct:.1}%"),
                     };
                     ui.add(
                         egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0))

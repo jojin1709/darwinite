@@ -2,6 +2,13 @@
 
 All notable changes to **darwinite** are documented in this file.
 
+## [0.3.2] - 2026-12-05
+
+### Added
+- Automatic OpenCore EFI + Kexts (`Lilu.kext` & `VirtualSMC.kext`) + `MacPro7,1` `config.plist` generator in `engine/wsm-vm` using QEMU's native `fat:rw:` virtual drive.
+- Persistent `VmHardwareConfig` (`%USERPROFILE%\.darwinite\vm_config.json`) with **CPU Cores (2–16)**, **RAM (4–32 GB)**, and **WHPX Acceleration** controls in `darwinite-gui` (with automatic TCG fallback).
+- Automatic hardened `wsm-webdav` server startup alongside QEMU in `start_wsm()` and clean shutdown in `cmd_stop()`.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

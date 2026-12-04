@@ -1,7 +1,6 @@
 use crate::ipc::{
     auth_token_path, ensure_auth_token, ensure_ipc_dirs, send_command, TransportMode, TransportUsed,
 };
-use crate::updater;
 use anyhow::{Context, Result};
 use darwinite_proto::{GuestCommand, GuestResponse};
 use std::env;
@@ -10,9 +9,16 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+pub use wsm_vm::provisioner::{provision_native_runtime, ProvisionProgress, RuntimePaths};
+pub use wsm_vm::VmHardwareConfig;
+use wsm_webdav::{WebDavConfig, WebDavServer};
+
+static WEBDAV_SERVER: Mutex<Option<WebDavServer>> = Mutex::new(None);
 
 const START_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const START_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -201,20 +207,33 @@ pub fn get_status_snapshot(addr: &str, transport: TransportMode) -> StatusSnapsh
     }
 }
 
-/// Initialize WSM and darwinite IPC directories (`darwinite init`).
+/// Initialize standalone native macOS runtime (`%LOCALAPPDATA%\darwinite\runtime\`),
+/// IPC directories, and auth token (`darwinite init`).
 pub fn cmd_init(addr: &str, transport: TransportMode) -> Result<()> {
-    println!("=== Step 1: Checking WSM Installation ===");
-    if let Some(exe) = find_wsm_executable() {
-        println!("WSM found: {}", exe.display());
+    println!("=== Step 1: Checking Standalone Native Runtime ===");
+    let paths = RuntimePaths::default_paths()?;
+    if paths.is_ready() {
+        println!("Native runtime ready at: {}", paths.root.display());
     } else {
-        println!("WSM is not installed on this machine.");
-        println!("Downloading and launching the latest WSM installer...");
-        updater::run_update_wsm(true)?;
+        println!(
+            "Provisioning standalone QEMU + OpenCore + Apple macOS Recovery into {}...",
+            paths.root.display()
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut last_stage = String::new();
+        provision_native_runtime(&cancel, |prog| {
+            if prog.stage != last_stage {
+                last_stage = prog.stage.to_string();
+                println!("  {}", prog.message);
+            }
+        })?;
+        println!("Native runtime provisioned successfully.");
     }
 
     println!();
-    println!("=== Step 2: Initializing Shared-Folder IPC ===");
+    println!("=== Step 2: Initializing Shared-Folder IPC & Auth Token ===");
     let (inbox, outbox) = ensure_ipc_dirs()?;
+    let _ = ensure_auth_token()?;
     println!("IPC Inbox:  {}", inbox.display());
     println!("IPC Outbox: {}", outbox.display());
 
@@ -255,16 +274,16 @@ pub fn cmd_init(addr: &str, transport: TransportMode) -> Result<()> {
     Ok(())
 }
 
-/// Launch the hardened Rust `wsm-daemon` (preferred if installed alongside `darwinite.exe`)
-/// or the installed WSM executable in the background, then wait up to 6s for `darwinited`.
+/// Boot the standalone QEMU runtime (`wsm-vm`) + hardened `wsm-daemon` (or installed WSM)
+/// in the background if not already running, then wait up to 6s for `darwinited`.
 pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
     let existing = find_running_wsm_processes();
     if existing.is_empty() {
         if let Some(daemon_exe) = find_hardened_wsm_daemon() {
             let token = ensure_auth_token()?;
-            let wsm_root = env::var_os("LOCALAPPDATA")
-                .map(|la| PathBuf::from(la).join("WSM"))
-                .unwrap_or_else(|| PathBuf::from("."));
+            let wsm_root = RuntimePaths::default_paths()
+                .map(|p| p.root)
+                .unwrap_or_else(|_| PathBuf::from("."));
             println!("Starting hardened Rust wsm-daemon: {}", daemon_exe.display());
             let mut cmd = Command::new(&daemon_exe);
             cmd.env("WSM_DAEMON_TOKEN", &token)
@@ -276,21 +295,46 @@ pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
             crate::configure_background_command(&mut cmd);
             cmd.spawn()
                 .with_context(|| format!("failed to launch wsm-daemon: {}", daemon_exe.display()))?;
-        } else {
-            let exe = find_wsm_executable().context(
-                "WSM installation not found under %LOCALAPPDATA%\\Programs\\WSM\\. Run `darwinite init` first.",
-            )?;
-            println!("Starting WSM in the background: {}", exe.display());
-            Command::new(&exe)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("failed to launch WSM executable: {}", exe.display()))?;
+        }
+
+        if let Ok(paths) = RuntimePaths::default_paths() {
+            if paths.is_ready() {
+                start_background_webdav();
+                let hw = VmHardwareConfig::load_or_default();
+                let mut vm_cfg = paths.to_vm_config_with_hw(&hw);
+                println!(
+                    "Booting standalone QEMU macOS VM ({} vCPU, {} GB RAM, WHPX={}): {}",
+                    vm_cfg.cpu_cores,
+                    vm_cfg.memory_mb / 1024,
+                    vm_cfg.enable_whpx,
+                    paths.qemu_exe().display()
+                );
+                if let Err(err) = wsm_vm::spawn_qemu(&vm_cfg) {
+                    if vm_cfg.enable_whpx {
+                        eprintln!("WHPX boot failed ({err}); falling back to TCG...");
+                        vm_cfg.enable_whpx = false;
+                        let _child = wsm_vm::spawn_qemu(&vm_cfg)
+                            .map_err(|e| anyhow::anyhow!("failed to spawn QEMU: {e}"))?;
+                    } else {
+                        return Err(anyhow::anyhow!("failed to spawn QEMU: {err}"));
+                    }
+                }
+            } else if find_hardened_wsm_daemon().is_none() {
+                let exe = find_wsm_executable().context(
+                    "Neither native runtime (%LOCALAPPDATA%\\darwinite\\runtime) nor WSM is installed. Run `darwinite init` first.",
+                )?;
+                println!("Starting WSM in the background: {}", exe.display());
+                Command::new(&exe)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("failed to launch WSM executable: {}", exe.display()))?;
+            }
         }
     } else {
         println!(
-            "WSM is already running ({} process(es) active).",
+            "Runtime is already running ({} process(es) active).",
             existing.len()
         );
     }
@@ -341,8 +385,15 @@ pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
     Ok(())
 }
 
-/// Gracefully terminate running WSM/QEMU processes to free RAM (`darwinite stop`).
+/// Gracefully terminate running WSM/QEMU processes and WebDAV server to free RAM (`darwinite stop`).
 pub fn cmd_stop() -> Result<()> {
+    if let Ok(mut guard) = WEBDAV_SERVER.lock() {
+        if let Some(mut srv) = guard.take() {
+            srv.stop();
+            println!("Stopped hardened WebDAV file server.");
+        }
+    }
+
     let mut sys = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
     );
@@ -433,6 +484,32 @@ fn find_largest_runtime_image(dir: &Path, depth: u8) -> Option<u64> {
     }
     best
 }
+fn start_background_webdav() {
+    let Ok(mut guard) = WEBDAV_SERVER.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) else {
+        return;
+    };
+    let Ok(token) = ensure_auth_token() else {
+        return;
+    };
+    let mut cfg = WebDavConfig::new(PathBuf::from(home), token);
+    cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], 49222));
+    match WebDavServer::start(cfg) {
+        Ok(srv) => {
+            println!("Started hardened WebDAV server on http://127.0.0.1:49222");
+            *guard = Some(srv);
+        }
+        Err(err) => {
+            eprintln!("WebDAV server could not bind 127.0.0.1:49222: {err}");
+        }
+    }
+}
+
 /// Locate the hardened Rust `wsm-daemon.exe` installed alongside `darwinite.exe`
 /// or in `%USERPROFILE%\.darwinite\bin\wsm-daemon.exe`.
 pub fn find_hardened_wsm_daemon() -> Option<PathBuf> {
