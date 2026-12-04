@@ -82,6 +82,18 @@ pub fn default_ipc_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".darwinite").join("ipc"))
 }
 
+/// Ensure `%USERPROFILE%\.darwinite\ipc\inbox` and `outbox` exist.
+pub fn ensure_ipc_dirs() -> Result<(PathBuf, PathBuf)> {
+    let ipc_dir = default_ipc_dir()?;
+    let inbox = ipc_dir.join("inbox");
+    let outbox = ipc_dir.join("outbox");
+    fs::create_dir_all(&inbox)
+        .with_context(|| format!("failed to create IPC inbox: {}", inbox.display()))?;
+    fs::create_dir_all(&outbox)
+        .with_context(|| format!("failed to create IPC outbox: {}", outbox.display()))?;
+    Ok((inbox, outbox))
+}
+
 fn send_tcp(addr: &str, cmd: &GuestCommand, connect_timeout: Duration) -> Result<GuestResponse> {
     let socket_addr: SocketAddr = addr
         .parse()

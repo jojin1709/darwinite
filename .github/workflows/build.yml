@@ -23,14 +23,15 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build darwinite-host (release)
-        run: cargo build --release -p darwinite-host
+      - name: Build darwinite-host and darwinite-gui (release)
+        run: cargo build --release -p darwinite-host -p darwinite-gui
 
       - name: Package Windows release archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path target/dist-windows | Out-Null
           Copy-Item target/x86_64-pc-windows-gnu/release/darwinite.exe target/dist-windows/darwinite.exe
+          Copy-Item target/x86_64-pc-windows-gnu/release/darwinite-gui.exe target/dist-windows/darwinite-gui.exe
           Copy-Item README.md target/dist-windows/README.md
           Copy-Item LICENSE target/dist-windows/LICENSE
           Compress-Archive -Path target/dist-windows/* -DestinationPath target/darwinite-windows-x86_64.zip -Force
@@ -52,6 +53,7 @@ jobs:
           name: darwinite-windows-x86_64
           path: |
             target/x86_64-pc-windows-gnu/release/darwinite.exe
+            target/x86_64-pc-windows-gnu/release/darwinite-gui.exe
             target/darwinite-windows-x86_64.zip
             target/darwinite-Setup.exe
 
@@ -117,5 +119,6 @@ jobs:
           files: |
             dist/darwinite-windows-x86_64/darwinite-Setup.exe
             dist/darwinite-windows-x86_64/darwinite.exe
+            dist/darwinite-windows-x86_64/darwinite-gui.exe
             dist/darwinite-windows-x86_64/darwinite-windows-x86_64.zip
             dist/darwinite-macos-universal/darwinite-macos-universal.tar.gz

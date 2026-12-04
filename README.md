@@ -2,7 +2,7 @@
 
 <p align="center"><em>Zero-overhead host-to-guest bridge for WSM (Windows Subsystem for macOS).</em></p>
 
-<p align="center"><em>A 100% pure-Rust CLI and macOS guest daemon that brings native path translation, shell execution, WSM auto-updates, and macOS menu bar control to Windows.</em></p>
+<p align="center"><em>A 100% pure-Rust Windows Desktop GUI (<code>eframe</code>/<code>egui</code>), CLI, and macOS guest daemon bringing native path translation, shell execution, GPU diagnostics, WSM auto-updates, and macOS menu bar control to Windows.</em></p>
 
 <p align="center">
   <a href="https://github.com/jojin1709/darwinite/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/jojin1709/darwinite/build.yml?branch=main&style=flat-square&label=build" alt="Build"></a>
@@ -52,12 +52,13 @@ flowchart LR
 | Crate | Responsibility |
 | --- | --- |
 | [`darwinite-proto`](darwinite-proto) | Shared newline-delimited JSON protocol (`GuestCommand`, `GuestResponse`) and framing helpers. |
-| [`darwinite-host`](darwinite-host) | Windows CLI (`darwinite`) with `clap` v4, `sysinfo` process monitoring, path translation, dual-transport IPC, and `ureq` WSM updater. |
+| [`darwinite-host`](darwinite-host) | Shared Windows host library + `darwinite.exe` CLI (`clap` v4, `sysinfo`, path translation, dual-transport IPC, GPU diagnostics, and `ureq` WSM updater). |
+| [`darwinite-gui`](darwinite-gui) | Pure-Rust native Windows desktop GUI (`darwinite-gui.exe`) built with `eframe` / `egui` and `rfd` sharing `darwinite-host` directly. |
 | [`darwinite-guest`](darwinite-guest) | Lightweight macOS daemon (`darwinited`) running a TCP listener (`0.0.0.0:49221`) and background shared-folder IPC watcher. |
 
 ---
 
-## WSM 0.2.4 Quick Setup
+## WSM 0.2.4 Quick Setup (All-in-One Workflow)
 
 ### 1. Install `darwinite` on Windows (Host)
 
@@ -69,7 +70,20 @@ Or build from source with the one-click PowerShell installer:
 .\scripts\install-host.ps1
 ```
 
-### 2. Install `darwinited` on macOS (Guest)
+### 2. Bootstrap & Control WSM with `darwinite`
+
+```powershell
+# 1. Auto-check/install WSM, create IPC folders, and verify guest status
+darwinite init
+
+# 2. Launch WSM in the background and wait until darwinited responds
+darwinite start
+
+# 3. Gracefully stop all WSM/QEMU processes to free RAM when done
+darwinite stop
+```
+
+### 3. Activate `darwinited` on macOS (First Time Only)
 
 1. Download the **`darwinite-macos-universal`** bundle from [GitHub Actions](https://github.com/jojin1709/darwinite/actions/workflows/build.yml) (containing `darwinited`, `install-guest.command`, and `com.darwinite.guest.plist`) and extract it to a Windows folder (e.g., `C:\Users\<YourName>\Downloads\darwinite-macos-universal`).
 2. Inside WSM 0.2.4, open **System Apps → Finder**, navigate to `~/Windows/C/Users/<YourName>/Downloads/darwinite-macos-universal`, and **double-click `install-guest.command`**.
@@ -82,6 +96,9 @@ Or build from source with the one-click PowerShell installer:
 
 | Command | Description | Example |
 | --- | --- | --- |
+| `init` | Bootstrap WSM (downloads/runs `WSM-Setup-*.exe` if missing), initialize IPC folders, and check `darwinited` | `darwinite init` |
+| `start` | Launch WSM in the background and poll until `darwinited` responds to `Ping` | `darwinite start` |
+| `stop` | Gracefully terminate running WSM/QEMU processes to free RAM | `darwinite stop` |
 | `status` | Inspect WSM/QEMU processes (`sysinfo`), ping `darwinited`, show active transport, and check WSM updates | `darwinite status` |
 | `path` | Translate a Windows path (stripping `\\?\`) to `~/Windows/<Drive>/...` | `darwinite path C:\Users\Name\file.txt` |
 | `run` | Launch a macOS application by name (`open -a`) | `darwinite run Safari` |

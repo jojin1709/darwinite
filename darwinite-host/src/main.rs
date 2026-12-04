@@ -1,14 +1,11 @@
-mod ipc;
-mod path;
-mod updater;
-
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use darwinite_host::ipc::{send_command, TransportMode};
+use darwinite_host::path::translate_win_to_mac_path;
+use darwinite_host::wsm::{self, GuestStatus};
+use darwinite_host::{gpu, updater};
 use darwinite_proto::{GuestCommand, GuestResponse, DEFAULT_HOST_ADDR};
-use ipc::{send_command, TransportMode, TransportUsed};
-use path::translate_win_to_mac_path;
 use std::io::{self, Write};
-use sysinfo::{ProcessRefreshKind, RefreshKind, System};
 
 /// High-performance CLI and host-to-guest bridge for WSM (Windows Subsystem for macOS).
 #[derive(Debug, Parser)]
@@ -28,6 +25,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Bootstrap WSM (installs if missing), initialize IPC folders, and verify guest connectivity.
+    Init,
+    /// Launch WSM in the background and wait until `darwinited` responds.
+    Start,
+    /// Gracefully terminate running WSM/QEMU processes to free RAM.
+    Stop,
     /// Inspect WSM/QEMU Windows processes and check `darwinited` connectivity.
     Status,
     /// Translate a Windows path into WSM's macOS shared path (`~/Windows/<Drive>/...`).
@@ -66,12 +69,17 @@ enum Commands {
         #[arg(long)]
         install: bool,
     },
+    /// Inspect Windows Vulkan GPU and macOS guest Metal status.
+    Gpu,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Init => wsm::cmd_init(&cli.addr, cli.transport),
+        Commands::Start => wsm::cmd_start(&cli.addr, cli.transport),
+        Commands::Stop => wsm::cmd_stop(),
         Commands::Status => cmd_status(&cli.addr, cli.transport),
         Commands::Path { win_path } => {
             let mac_path = translate_win_to_mac_path(&win_path)?;
@@ -84,70 +92,38 @@ fn main() -> Result<()> {
         Commands::Menu => cmd_menu(&cli.addr, cli.transport),
         Commands::ClickMenu { menu, item } => cmd_click_menu(&cli.addr, cli.transport, menu, item),
         Commands::UpdateWsm { install } => updater::run_update_wsm(install),
+        Commands::Gpu => cmd_gpu(&cli.addr, cli.transport),
     }
 }
 
 fn cmd_status(addr: &str, transport: TransportMode) -> Result<()> {
-    let mut sys = System::new_with_specifics(
-        RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()),
-    );
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-
-    let mut matches: Vec<_> = sys
-        .processes()
-        .iter()
-        .filter(|(_, proc_info)| {
-            let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
-            name.contains("wsm") || name.contains("qemu")
-        })
-        .map(|(pid, proc_info)| {
-            let ram_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);
-            (
-                pid.as_u32(),
-                proc_info.name().to_string_lossy().into_owned(),
-                ram_mb,
-            )
-        })
-        .collect();
-
-    matches.sort_by_key(|(pid, _, _)| *pid);
+    let snap = wsm::get_status_snapshot(addr, transport);
 
     println!("=== WSM Host Processes ===");
-    if matches.is_empty() {
+    if snap.processes.is_empty() {
         println!("No running WSM or QEMU processes found.");
     } else {
         println!("{:<10} {:<32} {:>10}", "PID", "NAME", "RAM (MB)");
-        for (pid, name, ram_mb) in matches {
-            println!("{pid:<10} {name:<32} {ram_mb:>10.1}");
+        for p in &snap.processes {
+            println!("{:<10} {:<32} {:>10.1}", p.pid, p.name, p.ram_mb);
         }
     }
 
     println!();
     println!("=== macOS Guest Daemon ===");
-    match send_command(addr, transport, &GuestCommand::Ping) {
-        Ok((
-            GuestResponse::Pong {
-                macos_version,
-                hostname,
-            },
-            used,
-        )) => {
+    match snap.guest {
+        GuestStatus::Online {
+            macos_version,
+            hostname,
+            transport,
+        } => {
             println!("Status:    reachable");
-            match used {
-                TransportUsed::Tcp => println!("Transport: TCP ({addr})"),
-                TransportUsed::Fs(dir) => println!("Transport: Shared Folder ({})", dir.display()),
-            }
+            println!("Transport: {transport}");
             println!("Hostname:  {hostname}");
             println!("macOS:     {macos_version}");
         }
-        Ok((GuestResponse::Error { message }, _)) => {
-            println!("Status:    error ({message})");
-        }
-        Ok((other, _)) => {
-            println!("Status:    unexpected response ({other:?})");
-        }
-        Err(err) => {
-            println!("Status:    unreachable ({err:#})");
+        GuestStatus::Offline { reason } => {
+            println!("Status:    unreachable ({reason})");
         }
     }
 
@@ -156,6 +132,13 @@ fn cmd_status(addr: &str, transport: TransportMode) -> Result<()> {
         println!("Note: WSM {latest_tag} is available (run `darwinite update-wsm --install` to upgrade).");
     }
 
+    Ok(())
+}
+
+fn cmd_gpu(addr: &str, transport: TransportMode) -> Result<()> {
+    let diag = gpu::collect_gpu_diagnostics(addr, transport);
+    println!("Windows GPU / Vulkan: {}", diag.windows_gpu);
+    println!("macOS Metal:          {}", diag.macos_metal);
     Ok(())
 }
 

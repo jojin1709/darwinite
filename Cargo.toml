@@ -4,6 +4,7 @@ members = [
     "darwinite-proto",
     "darwinite-host",
     "darwinite-guest",
+    "darwinite-gui",
 ]
 
 [workspace.package]
