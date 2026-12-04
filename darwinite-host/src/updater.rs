@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const WSM_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/mxhm11cr/WSM/releases/latest";
@@ -75,7 +77,7 @@ pub fn run_update_wsm(install: bool) -> Result<()> {
 
         println!();
         println!("Downloading {} -> {} ...", release.asset_name, dest.display());
-        download_with_progress(&release.download_url, &dest)?;
+        download_with_progress(&release.download_url, &dest, None, |_, _, _| {})?;
 
         write_installed_version(&release.tag_name)?;
         println!("Recorded installed WSM version ({}) in {}", release.tag_name, version_file_path()?.display());
@@ -87,6 +89,42 @@ pub fn run_update_wsm(install: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Stream the latest `WSM-Setup-*.exe` release from GitHub in 16 KB chunks with
+/// cancellation support and live `(downloaded_bytes, total_bytes, percent)` callbacks.
+pub fn download_latest_wsm_with_progress<F>(
+    cancel_flag: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, Option<u64>, f32),
+{
+    let release = fetch_latest_release(Duration::from_secs(10))?;
+    let downloads_dir = downloads_dir()?;
+    fs::create_dir_all(&downloads_dir).with_context(|| {
+        format!(
+            "failed to create Downloads directory: {}",
+            downloads_dir.display()
+        )
+    })?;
+
+    let clean_tag = release.tag_name.trim_start_matches(['v', 'V']);
+    let file_name = if clean_tag.is_empty() {
+        release.asset_name.clone()
+    } else {
+        format!("WSM-Setup-{clean_tag}.exe")
+    };
+    let dest = downloads_dir.join(file_name);
+
+    download_with_progress(
+        &release.download_url,
+        &dest,
+        Some(cancel_flag),
+        &mut on_progress,
+    )?;
+    write_installed_version(&release.tag_name)?;
+    Ok(dest)
 }
 
 /// Non-blocking / fast check for `darwinite status`. Returns `Some(latest_tag)` if
@@ -135,7 +173,15 @@ fn parse_github_release(gh: GithubRelease) -> Result<WsmRelease> {
     })
 }
 
-fn download_with_progress(url: &str, dest: &Path) -> Result<()> {
+fn download_with_progress<F>(
+    url: &str,
+    dest: &Path,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, Option<u64>, f32),
+{
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
@@ -155,11 +201,19 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<()> {
     let mut file = File::create(dest)
         .with_context(|| format!("failed to create installer file: {}", dest.display()))?;
 
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; 16 * 1024];
     let mut downloaded: u64 = 0;
     let mut last_percent: u64 = u64::MAX;
 
     loop {
+        if let Some(flag) = cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                bail!("download cancelled by user");
+            }
+        }
+
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
@@ -167,23 +221,33 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<()> {
         file.write_all(&buf[..n])?;
         downloaded += n as u64;
 
-        if let Some(total) = total_bytes.filter(|&t| t > 0) {
-            let pct = (downloaded.saturating_mul(100)) / total;
-            if pct != last_percent {
-                last_percent = pct;
+        let pct_f32 = match total_bytes {
+            Some(total) if total > 0 => ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32,
+            _ => 0.0,
+        };
+        on_progress(downloaded, total_bytes, pct_f32);
+
+        if cancel_flag.is_none() {
+            if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                let pct = (downloaded.saturating_mul(100)) / total;
+                if pct != last_percent {
+                    last_percent = pct;
+                    let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                    let mb_total = total as f64 / (1024.0 * 1024.0);
+                    print!("\r  Progress: {pct:3}% ({mb_done:.1} / {mb_total:.1} MB)");
+                    let _ = io::stdout().flush();
+                }
+            } else {
                 let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-                let mb_total = total as f64 / (1024.0 * 1024.0);
-                print!("\r  Progress: {pct:3}% ({mb_done:.1} / {mb_total:.1} MB)");
+                print!("\r  Downloaded: {mb_done:.1} MB");
                 let _ = io::stdout().flush();
             }
-        } else {
-            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-            print!("\r  Downloaded: {mb_done:.1} MB");
-            let _ = io::stdout().flush();
         }
     }
     file.flush()?;
-    println!();
+    if cancel_flag.is_none() {
+        println!();
+    }
 
     if downloaded == 0 {
         bail!("downloaded installer file is empty");

@@ -1,6 +1,6 @@
 use crate::ipc::{ensure_ipc_dirs, send_command, TransportMode, TransportUsed};
 use crate::updater;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use darwinite_proto::{GuestCommand, GuestResponse};
 use std::env;
 use std::fs;
@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System};
 
-const START_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const START_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
+const START_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const EXPECTED_MACOS_IMAGE_BYTES: u64 = 21_152_710_656; // ~19.7 GB macOS runtime image
 
 /// Information about a running WSM/QEMU host process.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,8 +156,10 @@ pub fn cmd_init(addr: &str, transport: TransportMode) -> Result<()> {
     Ok(())
 }
 
-/// Launch WSM in the background if not already running and wait for `darwinited` (`darwinite start`).
-pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
+/// Launch WSM in the background if not already running and wait up to 8s for `darwinited`.
+/// Returns a user-facing status message and finishes cleanly even if `darwinited` is not
+/// installed in the guest yet.
+pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
     let existing = find_running_wsm_processes();
     if existing.is_empty() {
         let exe = find_wsm_executable().context(
@@ -178,7 +181,7 @@ pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
 
     let _ = ensure_ipc_dirs();
 
-    print!("Waiting for darwinited to respond...");
+    print!("Waiting up to {}s for darwinited...", START_WAIT_TIMEOUT.as_secs());
     let _ = io::stdout().flush();
 
     let deadline = Instant::now() + START_WAIT_TIMEOUT;
@@ -192,20 +195,20 @@ pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
         )) = send_command(addr, transport, &GuestCommand::Ping)
         {
             println!(" ready!");
-            match used {
-                TransportUsed::Tcp => println!("Transport: TCP ({addr})"),
-                TransportUsed::Fs(dir) => println!("Transport: Shared Folder ({})", dir.display()),
-            }
-            println!("Hostname:  {hostname}");
-            println!("macOS:     {macos_version}");
-            return Ok(());
+            let via = match used {
+                TransportUsed::Tcp => format!("TCP ({addr})"),
+                TransportUsed::Fs(dir) => format!("Shared Folder ({})", dir.display()),
+            };
+            return Ok(format!(
+                "WSM started — darwinited connected (macOS {macos_version} · {hostname}) via {via}"
+            ));
         }
 
         if Instant::now() >= deadline {
             println!();
-            bail!(
-                "timed out after {}s waiting for darwinited. Ensure WSM booted macOS and `install-guest.command` has been run.",
-                START_WAIT_TIMEOUT.as_secs()
+            return Ok(
+                "WSM launched. darwinited did not respond within 6s — macOS may still be booting, or run `install-guest.command` inside WSM Finder if not yet installed."
+                    .to_string(),
             );
         }
 
@@ -213,6 +216,13 @@ pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
         let _ = io::stdout().flush();
         thread::sleep(START_POLL_INTERVAL);
     }
+}
+
+/// Launch WSM in the background if not already running and wait for `darwinited` (`darwinite start`).
+pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
+    let msg = start_wsm(addr, transport)?;
+    println!("{msg}");
+    Ok(())
 }
 
 /// Gracefully terminate running WSM/QEMU processes to free RAM (`darwinite stop`).
@@ -257,6 +267,56 @@ pub fn cmd_stop() -> Result<()> {
     Ok(())
 }
 
+/// Scan `%LOCALAPPDATA%\WSM` and `%LOCALAPPDATA%\Programs\WSM` for `.img`, `.qcow2`, or `.dmg`
+/// runtime files and return `(current_bytes, expected_bytes, percent)`.
+pub fn get_macos_runtime_progress() -> Option<(u64, u64, f32)> {
+    let local_app_data = env::var_os("LOCALAPPDATA")?;
+    let base = PathBuf::from(local_app_data);
+    let dirs = [base.join("WSM"), base.join("Programs").join("WSM")];
+    get_macos_runtime_progress_in_dirs(&dirs)
+}
+
+fn get_macos_runtime_progress_in_dirs(dirs: &[PathBuf]) -> Option<(u64, u64, f32)> {
+    let mut largest: Option<u64> = None;
+    for dir in dirs {
+        if let Some(size) = find_largest_runtime_image(dir, 3) {
+            largest = Some(largest.map_or(size, |prev| prev.max(size)));
+        }
+    }
+    let bytes = largest?;
+    let pct = ((bytes as f64 / EXPECTED_MACOS_IMAGE_BYTES as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    Some((bytes, EXPECTED_MACOS_IMAGE_BYTES, pct))
+}
+
+fn find_largest_runtime_image(dir: &Path, depth: u8) -> Option<u64> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let mut best: Option<u64> = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(sub) = find_largest_runtime_image(&path, depth - 1) {
+                best = Some(best.map_or(sub, |prev| prev.max(sub)));
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("img" | "qcow2" | "dmg")) {
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    if len > 0 {
+                        best = Some(best.map_or(len, |prev| prev.max(len)));
+                    }
+                }
+            }
+        }
+    }
+    best
+}
 /// Locate the installed WSM executable via `%LOCALAPPDATA%\Programs\WSM\` or Uninstall registry keys.
 pub fn find_wsm_executable() -> Option<PathBuf> {
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
@@ -359,6 +419,24 @@ mod tests {
         let wsm_exe = base.join("WSM.exe");
         fs::write(&wsm_exe, b"binary").unwrap();
         assert_eq!(find_exe_in_dir(&base), Some(wsm_exe));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn computes_macos_runtime_image_progress() {
+        let base = env::temp_dir().join(format!("darwinite_img_prog_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        assert!(get_macos_runtime_progress_in_dirs(&[base.clone()]).is_none());
+
+        let img = base.join("macOS.img");
+        fs::write(&img, vec![0u8; 1024 * 1024]).unwrap();
+        let (bytes, total, pct) = get_macos_runtime_progress_in_dirs(&[base.clone()]).unwrap();
+        assert_eq!(bytes, 1024 * 1024);
+        assert_eq!(total, EXPECTED_MACOS_IMAGE_BYTES);
+        assert!(pct > 0.0 && pct < 1.0);
 
         let _ = fs::remove_dir_all(&base);
     }

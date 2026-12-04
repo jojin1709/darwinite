@@ -53,7 +53,7 @@ try {
         $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
         $Shortcut.TargetPath = $TargetGui
         $Shortcut.WorkingDirectory = $InstallDir
-        $Shortcut.Description = "Darwinite — WSM Host-to-Guest Control Center"
+        $Shortcut.Description = "Darwinite - WSM Host-to-Guest Control Center"
         $Shortcut.Save()
         Write-Host "Created shortcut: $ShortcutPath"
     }

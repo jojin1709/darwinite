@@ -35,6 +35,12 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\Darwinite"; Filename: "{app}\darwinite-gui.exe"
 Name: "{userdesktop}\Darwinite"; Filename: "{app}\darwinite-gui.exe"
 
+[Tasks]
+Name: "autoinit"; Description: "Download & initialize macOS Runtime Engine now"; GroupDescription: "Post-install setup:"
+
+[Run]
+Filename: "{app}\darwinite-gui.exe"; Parameters: "--auto-init"; Description: "Launch Darwinite and initialize macOS Runtime Engine"; Flags: nowait postinstall skipifsilent; Tasks: autoinit
+
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}'))
 
