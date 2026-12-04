@@ -1,87 +1,127 @@
-# darwinite
+<h1 align="center">darwinite</h1>
 
-A 100% pure-Rust Cargo workspace acting as a high-performance CLI and host-to-guest bridge for **WSM (Windows Subsystem for macOS)** (tested for WSM 0.2.4).
+<p align="center"><em>Zero-overhead host-to-guest bridge for WSM (Windows Subsystem for macOS).</em></p>
 
-## Workspace Structure
+<p align="center"><em>A 100% pure-Rust CLI and macOS guest daemon that brings native path translation, shell execution, WSM auto-updates, and macOS menu bar control to Windows.</em></p>
 
-- **`darwinite-proto`**: Shared newline-delimited JSON protocol (`GuestCommand` and `GuestResponse`).
-- **`darwinite-host`**: Windows CLI binary (`darwinite`) using `clap` v4 and `sysinfo` to inspect WSM/QEMU processes, translate Windows paths, and control the macOS guest.
-- **`darwinite-guest`**: Lightweight macOS guest daemon (`darwinited`) running both a TCP server (`0.0.0.0:49221`) and a zero-config shared-folder IPC watcher, executing commands and querying/clicking macOS menu bar items via native `osascript`.
-- **`scripts/`**: One-click installers for Windows ([install-host.ps1](scripts/install-host.ps1)) and macOS ([install-guest.command](scripts/install-guest.command)).
+<p align="center">
+  <a href="https://github.com/jojin1709/darwinite/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/jojin1709/darwinite/build.yml?branch=main&style=flat-square&label=build" alt="Build"></a>
+  <a href="https://github.com/jojin1709/darwinite/releases/latest"><img src="https://img.shields.io/github/v/release/jojin1709/darwinite?style=flat-square&color=5aa2ff" alt="Latest Release"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Made%20with-Rust-dea584?style=flat-square&logo=rust&logoColor=white" alt="Made with Rust"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-30363d?style=flat-square" alt="License"></a>
+  <br>
+  <a href="https://github.com/jojin1709/darwinite"><img src="https://img.shields.io/github/stars/jojin1709/darwinite?style=social" alt="GitHub stars"></a>
+  <a href="https://github.com/sponsors/jojin1709"><img src="https://img.shields.io/github/sponsors/jojin1709?style=social&label=Sponsor" alt="GitHub Sponsors"></a>
+</p>
 
-## Dual-Transport IPC (`auto` = TCP + Shared Folder Fallback)
+<p align="center">Pure Rust · Zero Electron / WebView2 overhead · Dual-Transport IPC (TCP + Shared Folder) · WSM 0.2.4 Ready</p>
 
-`darwinite` works out-of-the-box with WSM without requiring manual TCP port forwarding:
+<p align="center">
+  <a href="https://github.com/jojin1709/darwinite/actions/workflows/build.yml">Builds</a> ·
+  <a href="https://github.com/jojin1709/darwinite/issues">Issues</a> ·
+  <a href="https://github.com/sponsors/jojin1709">Sponsor</a> ·
+  <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a>
+</p>
 
-- **`auto` (default)**: Attempts TCP (`127.0.0.1:49221`) with a `300ms` connect timeout. If TCP is unreachable or times out, it automatically falls back to shared-folder file-drop IPC:
-  - **Host (`darwinite`)** writes `req_<id>.json` to `%USERPROFILE%\.darwinite\ipc\inbox\` and polls `%USERPROFILE%\.darwinite\ipc\outbox\res_<id>.json` (10s timeout, cleaning up processed files).
-  - **Guest (`darwinited`)** watches `~/Windows/C/Users/*/.darwinite/ipc/inbox/` in a background thread, executes the same `GuestCommand` handler, and writes `res_<id>.json` to the matching `outbox/` directory.
-- **`--transport <auto|tcp|fs>`** (or `DARWINITE_TRANSPORT`): Explicitly force `tcp` or `fs` when needed.
+<p align="center">Made in India 🇮🇳 by <a href="https://github.com/jojin1709">JOJIN JOHN</a> · <a href="https://github.com/sponsors/jojin1709">❤️ Sponsor me</a> · <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></p>
+
+---
+
+## Why darwinite
+
+- **100% Pure Rust** — Zero Tauri, Electron, WebView2, or JavaScript/HTML overhead; fast native binaries on both Windows (`darwinite.exe`) and macOS (`darwinited`).
+- **Dual-Transport IPC (`auto`)** — Tries TCP (`127.0.0.1:49221`, `300ms` timeout) first and automatically falls back to zero-config shared-folder file-drop IPC (`%USERPROFILE%\.darwinite\ipc\` ↔ `~/Windows/C/Users/*/.darwinite/ipc/`) when port forwarding isn't configured.
+- **Solves WSM's Missing Menu Bar** — Inspects the active macOS app's top menu bar (`darwinite menu`) and triggers any menu item (`darwinite click-menu`) using native `osascript` System Events.
+- **Seamless Windows ↔ macOS File Bridge** — Converts Windows paths (including `\\?\` extended-length prefixes) into `~/Windows/<Drive>/...` and opens Windows files directly in their default macOS apps.
+- **Built-In WSM Self-Updater** — Checks `mxhm11cr/WSM` on GitHub for new `WSM-Setup-*.exe` releases and downloads/launches the installer (`darwinite update-wsm --install`).
+- **One-Click Installers** — Includes [install-host.ps1](scripts/install-host.ps1) for Windows and a double-clickable [install-guest.command](scripts/install-guest.command) LaunchAgent bundle for macOS.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["darwinite-host (Windows CLI)"] -->|"TCP 127.0.0.1:49221 (300ms)"| DAEMON["darwinite-guest (darwinited)"]
+    CLI -.->|"Fallback: Shared Folder IPC"| DAEMON
+    PROTO["darwinite-proto (JSON Protocol)"] --> CLI
+    PROTO --> DAEMON
+    DAEMON -->|"open / zsh / osascript"| MAC["macOS Guest (WSM 0.2.4)"]
+```
+
+| Crate | Responsibility |
+| --- | --- |
+| [`darwinite-proto`](darwinite-proto) | Shared newline-delimited JSON protocol (`GuestCommand`, `GuestResponse`) and framing helpers. |
+| [`darwinite-host`](darwinite-host) | Windows CLI (`darwinite`) with `clap` v4, `sysinfo` process monitoring, path translation, dual-transport IPC, and `ureq` WSM updater. |
+| [`darwinite-guest`](darwinite-guest) | Lightweight macOS daemon (`darwinited`) running a TCP listener (`0.0.0.0:49221`) and background shared-folder IPC watcher. |
+
+---
 
 ## WSM 0.2.4 Quick Setup
 
 ### 1. Install `darwinite` on Windows (Host)
 
-Run the one-click PowerShell installer to build `darwinite.exe` in release mode, install it to `%USERPROFILE%\.darwinite\bin\darwinite.exe`, and add it to your User `PATH`:
+Run the one-click PowerShell installer to build `darwinite.exe` in release mode, copy it to `%USERPROFILE%\.darwinite\bin\darwinite.exe`, and add it to your User `PATH`:
 
 ```powershell
 .\scripts\install-host.ps1
 ```
 
-Or download `darwinite.exe` from the **`darwinite-windows-x86_64`** GitHub Actions artifact.
+Or download `darwinite.exe` from the **`darwinite-windows-x86_64`** artifact in [GitHub Actions](https://github.com/jojin1709/darwinite/actions/workflows/build.yml).
 
 ### 2. Install `darwinited` on macOS (Guest)
 
-1. Download the **`darwinite-macos-universal`** bundle from GitHub Actions (containing `darwinited`, `install-guest.command`, and `com.darwinite.guest.plist`) and extract it to a Windows folder (e.g. `C:\Users\<YourName>\Downloads\darwinite-macos-universal`).
+1. Download the **`darwinite-macos-universal`** bundle from [GitHub Actions](https://github.com/jojin1709/darwinite/actions/workflows/build.yml) (containing `darwinited`, `install-guest.command`, and `com.darwinite.guest.plist`) and extract it to a Windows folder (e.g., `C:\Users\<YourName>\Downloads\darwinite-macos-universal`).
 2. Inside WSM 0.2.4, open **System Apps → Finder**, navigate to `~/Windows/C/Users/<YourName>/Downloads/darwinite-macos-universal`, and **double-click `install-guest.command`**.
-   - This installs `darwinited` to `/usr/local/bin/darwinited`, installs `com.darwinite.guest.plist` into `~/Library/LaunchAgents/`, and immediately starts the daemon via `launchctl bootstrap`.
-3. Open **System Apps → System Settings → Privacy & Security → Accessibility** and grant Accessibility permission to `/usr/local/bin/darwinited` so `darwinite menu` and `darwinite click-menu` can inspect and click macOS menu bar items.
+   - Installs `darwinited` to `/usr/local/bin/darwinited`, installs `com.darwinite.guest.plist` into `~/Library/LaunchAgents/`, and starts the service via `launchctl bootstrap`.
+3. Open **System Apps → System Settings → Privacy & Security → Accessibility** and grant Accessibility permission to `/usr/local/bin/darwinited` so `darwinite menu` and `darwinite click-menu` work.
+
+---
+
+## CLI Reference
+
+| Command | Description | Example |
+| --- | --- | --- |
+| `status` | Inspect WSM/QEMU processes (`sysinfo`), ping `darwinited`, show active transport, and check WSM updates | `darwinite status` |
+| `path` | Translate a Windows path (stripping `\\?\`) to `~/Windows/<Drive>/...` | `darwinite path C:\Users\Name\file.txt` |
+| `run` | Launch a macOS application by name (`open -a`) | `darwinite run Safari` |
+| `open` | Open a Windows file in its default macOS application | `darwinite open C:\Users\Name\doc.pdf` |
+| `exec` | Run a shell command inside macOS via `/bin/zsh -c` | `darwinite exec "sw_vers && uname -a"` |
+| `menu` | Display the active macOS application's top menu bar items | `darwinite menu` |
+| `click-menu` | Trigger a menu bar item on the active macOS application | `darwinite click-menu File "New Window"` |
+| `update-wsm` | Check GitHub for the latest `WSM-Setup-*.exe` release (`--install` downloads & runs it) | `darwinite update-wsm --install` |
+
+Global options: `--transport <auto|tcp|fs>` (`DARWINITE_TRANSPORT`), `--addr <HOST:PORT>` (`DARWINITE_ADDR`, default `127.0.0.1:49221`).
+
+---
 
 ## Prebuilt Artifacts (GitHub Actions)
 
 Every push and pull request runs [.github/workflows/build.yml](.github/workflows/build.yml) and uploads:
 
 - **`darwinite-windows-x86_64`**: `darwinite.exe` built on `windows-latest`.
-- **`darwinite-macos-universal`**: Ready-to-install bundle (`darwinited` universal binary for `x86_64` + `aarch64`, `install-guest.command`, and `com.darwinite.guest.plist`) built on `macos-latest`.
+- **`darwinite-macos-universal`**: Ready-to-install bundle (`darwinited` universal binary for `x86_64` + `aarch64` via `lipo`, `install-guest.command`, and `com.darwinite.guest.plist`) built on `macos-latest`.
 
-## Usage (`darwinite` on Windows)
+---
 
-```powershell
-# Check WSM/QEMU host processes, ping darwinited, and report active transport
-darwinite status
+## Sponsors
 
-# Force shared-folder IPC or TCP explicitly
-darwinite --transport fs status
-darwinite --transport tcp status
+<p align="center">
+  <strong>darwinite</strong> is free and open-source. If it improved your WSM workflow or saved you time, please consider sponsoring development.<br>
+  Your support helps cover testing hardware, code-signing, and new features.
+</p>
 
-# Translate a Windows path to WSM's macOS shared path
-darwinite path C:\Users\Name\file.txt
-# -> ~/Windows/C/Users/Name/file.txt
+<p align="center">
+  <a href="https://github.com/sponsors/jojin1709"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-%E2%9D%A4-db61a2?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+  <a href="https://buymeacoffee.com/jojin1709"><img src="https://img.shields.io/badge/Buy_me_a_coffee-%E2%98%95-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
+</p>
 
-# Launch a macOS application
-darwinite run Safari
+---
 
-# Open a Windows file in its default macOS application
-darwinite open C:\Users\Name\document.pdf
+## License
 
-# Run a shell command inside macOS (/bin/zsh -c)
-darwinite exec "sw_vers && uname -a"
+Licensed under `MIT OR Apache-2.0`.
 
-# Inspect the active macOS app's top menu bar
-darwinite menu
-
-# Click a menu bar item on the active macOS app
-darwinite click-menu File "New Window"
-
-# Check GitHub for a newer WSM release
-darwinite update-wsm
-
-# Download WSM-Setup-*.exe to Downloads and launch the installer
-darwinite update-wsm --install
-```
-
-You can override the target guest address (`127.0.0.1:49221`) with `--addr` or `DARWINITE_ADDR`, and the guest bind address (`0.0.0.0:49221`) with `--bind` or `DARWINITE_BIND`.
-
-## Developer
-
-- **JOJIN JOHN**
+<p align="center">
+  <sub>Developed by <strong>JOJIN JOHN</strong> · <a href="mailto:jojinn1709@gmail.com">jojinn1709@gmail.com</a> · <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></sub>
+</p>
