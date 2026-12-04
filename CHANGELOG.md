@@ -2,6 +2,17 @@
 
 All notable changes to **darwinite** are documented in this file.
 
+## [0.2.2] - 2026-12-04
+
+### Added
+- Built-in **Darwinite Self-Updater** in `darwinite-gui` checking `jojin1709/darwinite` GitHub Releases with one-click **Download & Update** (`darwinite-Setup.exe`).
+- Bottom footer and tabbed **About Darwinite** modal in `darwinite-gui` with **Credits & Thanks**, **Privacy**, **Terms**, and **Security**.
+- Added `PRIVACY.md` and `TERMS.md` repository policy files.
+
+### Fixed
+- Suppressed Windows console window popups (`CREATE_NO_WINDOW`) on background `netsh`, `reg`, `icacls`, `powershell`, and `vulkaninfo` calls.
+- Rearranged `darwinite-gui` cards to full-width with a 2-column middle row so the **GPU & Activity Console** is spacious and visible, and replaced unsupported emoji glyphs with crisp labels.
+
 ## [0.2.1] - 2026-12-04
 
 ### Security

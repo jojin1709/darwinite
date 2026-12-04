@@ -922,7 +922,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "darwinite-guest"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "darwinite-proto",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-gui"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "darwinite-host",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-host"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-proto"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",

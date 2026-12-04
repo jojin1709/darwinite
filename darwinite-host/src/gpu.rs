@@ -19,7 +19,10 @@ pub fn collect_gpu_diagnostics(addr: &str, transport: TransportMode) -> GpuDiagn
 
 /// Inspect Windows Vulkan support (`vulkaninfo --summary`) and GPU adapter name.
 pub fn check_windows_vulkan() -> String {
-    if let Ok(out) = Command::new("vulkaninfo").arg("--summary").output() {
+    let mut vulkan_cmd = Command::new("vulkaninfo");
+    vulkan_cmd.arg("--summary");
+    crate::configure_background_command(&mut vulkan_cmd);
+    if let Ok(out) = vulkan_cmd.output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             let lines: Vec<&str> = text
@@ -34,14 +37,14 @@ pub fn check_windows_vulkan() -> String {
         }
     }
 
-    if let Ok(out) = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
-        ])
-        .output()
-    {
+    let mut ps_cmd = Command::new("powershell");
+    ps_cmd.args([
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
+    ]);
+    crate::configure_background_command(&mut ps_cmd);
+    if let Ok(out) = ps_cmd.output() {
         if out.status.success() {
             let gpus: Vec<&str> = std::str::from_utf8(&out.stdout)
                 .unwrap_or("")

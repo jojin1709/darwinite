@@ -3,7 +3,7 @@
 use darwinite_host::gpu::{self, GpuDiagnostics};
 use darwinite_host::ipc::{send_command, TransportMode};
 use darwinite_host::path::translate_win_to_mac_path;
-use darwinite_host::updater;
+use darwinite_host::updater::{self, DarwiniteRelease};
 use darwinite_host::wsm::{self, GuestStatus, StatusSnapshot, WsmSecurityStatus};
 use darwinite_proto::{GuestCommand, GuestResponse, DEFAULT_HOST_ADDR};
 use eframe::egui;
@@ -20,12 +20,12 @@ const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const ICON_PNG_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/darwinite.png"));
 
 const QUICK_APPS: &[(&str, &str)] = &[
-    ("🧭 Safari", "Safari"),
-    ("📁 Finder", "Finder"),
+    ("Safari", "Safari"),
+    ("Finder", "Finder"),
     (">_ Terminal", "Terminal"),
-    ("⚙ System Settings", "System Settings"),
-    ("📝 Notes", "Notes"),
-    ("🛍 App Store", "App Store"),
+    ("System Settings", "System Settings"),
+    ("Notes", "Notes"),
+    ("App Store", "App Store"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,7 @@ enum ActiveTask {
     CheckGpu,
     UpdateWsm,
     DownloadWsm,
+    UpdateDarwinite,
     LaunchApp(String),
     OpenFile,
     RefreshMenus,
@@ -53,6 +54,7 @@ impl ActiveTask {
             Self::CheckGpu => "Checking GPU...".to_string(),
             Self::UpdateWsm => "Checking WSM updates...".to_string(),
             Self::DownloadWsm => "Downloading WSM runtime...".to_string(),
+            Self::UpdateDarwinite => "Downloading Darwinite update...".to_string(),
             Self::LaunchApp(app) => format!("Launching {app}..."),
             Self::OpenFile => "Opening file on macOS...".to_string(),
             Self::RefreshMenus => "Refreshing menus...".to_string(),
@@ -75,10 +77,19 @@ struct LogEntry {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfoModal {
+    Credits,
+    Privacy,
+    Terms,
+    Security,
+}
+
 enum AppEvent {
     StatusUpdated(StatusSnapshot),
     SecurityUpdated(WsmSecurityStatus),
     DiskProgressUpdated(Option<(u64, u64, f32)>),
+    DarwiniteUpdateAvailable(Option<DarwiniteRelease>),
     DownloadProgress {
         gen_id: u64,
         downloaded: u64,
@@ -131,6 +142,8 @@ struct DarwiniteApp {
 
     gpu_diag: Option<GpuDiagnostics>,
     logs: Vec<LogEntry>,
+    available_update: Option<DarwiniteRelease>,
+    open_modal: Option<InfoModal>,
 
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
@@ -161,12 +174,15 @@ impl DarwiniteApp {
             gpu_diag: None,
             logs: vec![LogEntry {
                 level: LogLevel::Info,
-                text: "Darwinite GUI v0.2.0 ready.".to_string(),
+                text: format!("Darwinite GUI v{} ready.", env!("CARGO_PKG_VERSION")),
             }],
+            available_update: None,
+            open_modal: None,
             tx,
             rx,
         };
         app.trigger_status_refresh(&cc.egui_ctx);
+        app.trigger_darwinite_update_check(&cc.egui_ctx);
         if auto_init {
             app.push_log(
                 LogLevel::Info,
@@ -208,6 +224,81 @@ impl DarwiniteApp {
             let _ = tx.send(AppEvent::DiskProgressUpdated(disk));
             ctx.request_repaint();
         });
+    }
+
+    fn trigger_darwinite_update_check(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let rel = updater::check_darwinite_update();
+            let _ = tx.send(AppEvent::DarwiniteUpdateAvailable(rel));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_darwinite_self_update(&mut self, ctx: &egui::Context, rel: DarwiniteRelease) {
+        if self.download_active {
+            return;
+        }
+        self.download_active = true;
+        self.download_progress = Some((0, None, 0.0));
+        self.download_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = self.download_cancel.clone();
+        let ctx_ui = ctx.clone();
+        let tag = rel.tag_name.clone();
+
+        self.spawn_task(
+            ctx,
+            ActiveTask::UpdateDarwinite,
+            &format!("Downloading Darwinite {tag} installer..."),
+            move |gen_id, tx| {
+                let mut last_ui_tick = Instant::now() - Duration::from_millis(100);
+                let result = updater::download_darwinite_setup_with_progress(
+                    &rel,
+                    &cancel_flag,
+                    |downloaded, total, percent| {
+                        if last_ui_tick.elapsed() >= Duration::from_millis(40) || percent >= 100.0 {
+                            last_ui_tick = Instant::now();
+                            let _ = tx.send(AppEvent::DownloadProgress {
+                                gen_id,
+                                downloaded,
+                                total,
+                                percent,
+                            });
+                            ctx_ui.request_repaint();
+                        }
+                    },
+                );
+
+                match result {
+                    Ok(installer_path) => {
+                        let _ = tx.send(AppEvent::Log {
+                            gen_id,
+                            level: LogLevel::Success,
+                            text: format!(
+                                "Darwinite {tag} downloaded -> {}. Launching installer...",
+                                installer_path.display()
+                            ),
+                        });
+                        if let Err(err) = Command::new(&installer_path).spawn() {
+                            let _ = tx.send(AppEvent::Log {
+                                gen_id,
+                                level: LogLevel::Error,
+                                text: format!("Failed to launch installer: {err}"),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::Log {
+                            gen_id,
+                            level: LogLevel::Error,
+                            text: format!("Darwinite update failed: {err:#}"),
+                        });
+                    }
+                }
+                let _ = tx.send(AppEvent::DownloadFinished { gen_id });
+            },
+        );
     }
 
     fn start_wsm_download(&mut self, ctx: &egui::Context) {
@@ -326,6 +417,19 @@ impl DarwiniteApp {
                 }
                 AppEvent::DiskProgressUpdated(disk) => {
                     self.macos_disk_progress = disk;
+                }
+                AppEvent::DarwiniteUpdateAvailable(rel) => {
+                    if let Some(r) = &rel {
+                        self.push_log(
+                            LogLevel::Warn,
+                            format!(
+                                "New Darwinite release {} is available (current: v{}).",
+                                r.tag_name,
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        );
+                    }
+                    self.available_update = rel;
                 }
                 AppEvent::DownloadProgress {
                     gen_id,
@@ -458,12 +562,17 @@ impl eframe::App for DarwiniteApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading(egui::RichText::new("darwinite").strong());
-                pill_badge(ui, "v0.2.0", egui::Color32::from_rgb(38, 84, 124));
+                pill_badge(
+                    ui,
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    egui::Color32::from_rgb(38, 84, 124),
+                );
                 ui.label(egui::RichText::new("WSM Host-to-Guest Control Center").weak());
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("↻ Refresh").clicked() {
+                    if ui.button("Refresh").clicked() {
                         self.trigger_status_refresh(ctx);
+                        self.trigger_darwinite_update_check(ctx);
                     }
                     egui::ComboBox::from_id_salt("transport_select")
                         .selected_text(match self.transport {
@@ -487,7 +596,7 @@ impl eframe::App for DarwiniteApp {
 
                     if let Some(task) = &self.active_task {
                         let label = task.label();
-                        if ui.button("✖ Cancel / Reset").clicked() {
+                        if ui.button("Cancel / Reset").clicked() {
                             self.cancel_active_task();
                         }
                         ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(250, 204, 21)));
@@ -541,19 +650,89 @@ impl eframe::App for DarwiniteApp {
             ui.add_space(4.0);
         });
 
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Developed by JOJIN JOHN").small().strong());
+                ui.separator();
+                ui.hyperlink_to(
+                    egui::RichText::new("GitHub").small(),
+                    "https://github.com/jojin1709/darwinite",
+                );
+                ui.hyperlink_to(
+                    egui::RichText::new("LinkedIn").small(),
+                    "https://www.linkedin.com/in/jojin-john/",
+                );
+                ui.hyperlink_to(
+                    egui::RichText::new("Sponsor").small(),
+                    "https://github.com/sponsors/jojin1709",
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Security").clicked() {
+                        self.open_modal = Some(InfoModal::Security);
+                    }
+                    if ui.small_button("Terms").clicked() {
+                        self.open_modal = Some(InfoModal::Terms);
+                    }
+                    if ui.small_button("Privacy").clicked() {
+                        self.open_modal = Some(InfoModal::Privacy);
+                    }
+                    if ui.small_button("Credits & Thanks").clicked() {
+                        self.open_modal = Some(InfoModal::Credits);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        });
+
         egui::CentralPanel::default().show(ctx, |ui| {
-            // 0. WSM Security Shield Warning Banner
+            // 0a. Darwinite App Self-Update Banner
+            if let Some(rel) = self.available_update.clone() {
+                let banner_width = ui.available_width();
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(20, 48, 74))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 189, 248)))
+                    .rounding(8.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width((banner_width - 20.0).max(120.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "New Darwinite Update Available: {} (installed: v{})",
+                                    rel.tag_name,
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .color(egui::Color32::from_rgb(186, 230, 253))
+                                .strong(),
+                            );
+                            if ui
+                                .add_enabled(!self.download_active, egui::Button::new("Download & Update"))
+                                .clicked()
+                            {
+                                self.start_darwinite_self_update(ctx, rel.clone());
+                            }
+                            ui.hyperlink_to("View Release", &rel.release_url);
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            // 0b. WSM Security Shield Warning Banner
             if let Some(sec) = self.security_status.clone() {
                 if sec.wsmd_port_exposed || sec.wsmd_running {
+                    let banner_width = ui.available_width();
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(56, 28, 28))
                         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(220, 68, 68)))
                         .rounding(8.0)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
+                            ui.set_min_width((banner_width - 24.0).max(120.0));
                             ui.label(
                                 egui::RichText::new(
-                                    "⚠ WSM Security Shield: wsmd.exe (127.0.0.1:17421) is active",
+                                    "[!] WSM Security Shield: wsmd.exe (127.0.0.1:17421) is active",
                                 )
                                 .color(egui::Color32::from_rgb(254, 202, 202))
                                 .strong(),
@@ -568,7 +747,7 @@ impl eframe::App for DarwiniteApp {
                             ui.horizontal_wrapped(|ui| {
                                 let is_stop = self.active_task == Some(ActiveTask::Stop);
                                 if ui
-                                    .add_enabled(!is_stop, egui::Button::new("■ Stop WSM When Idle"))
+                                    .add_enabled(!is_stop, egui::Button::new("Stop WSM When Idle"))
                                     .clicked()
                                 {
                                     self.spawn_task(
@@ -596,7 +775,7 @@ impl eframe::App for DarwiniteApp {
 
                                 let is_lock = self.active_task == Some(ActiveTask::LockDownIpc);
                                 if ui
-                                    .add_enabled(!is_lock, egui::Button::new("🛡 Lock Down IPC Permissions"))
+                                    .add_enabled(!is_lock, egui::Button::new("Lock Down IPC Permissions"))
                                     .clicked()
                                 {
                                     self.spawn_task(
@@ -633,9 +812,9 @@ impl eframe::App for DarwiniteApp {
                                     "IPC Token: Missing"
                                 };
                                 ui.label(
-                                    egui::RichText::new(format!("{token_label} · {fw_label}"))
+                                    egui::RichText::new(format!("{token_label}  |  {fw_label}"))
                                         .small()
-                                        .weak(),
+                                        .color(egui::Color32::from_rgb(245, 210, 210)),
                                 );
                             });
                         });
@@ -649,7 +828,7 @@ impl eframe::App for DarwiniteApp {
                 ui.horizontal_wrapped(|ui| {
                     let is_init = self.active_task == Some(ActiveTask::Init);
                     if ui
-                        .add_enabled(!is_init, egui::Button::new("⚙ Init / Setup WSM"))
+                        .add_enabled(!is_init, egui::Button::new("Init / Setup WSM"))
                         .clicked()
                     {
                         let addr = self.addr.clone();
@@ -676,7 +855,7 @@ impl eframe::App for DarwiniteApp {
 
                     let is_start = self.active_task == Some(ActiveTask::Start);
                     if ui
-                        .add_enabled(!is_start, egui::Button::new("▶ Start Runtime"))
+                        .add_enabled(!is_start, egui::Button::new("Start Runtime"))
                         .clicked()
                     {
                         let addr = self.addr.clone();
@@ -708,7 +887,7 @@ impl eframe::App for DarwiniteApp {
 
                     let is_stop = self.active_task == Some(ActiveTask::Stop);
                     if ui
-                        .add_enabled(!is_stop, egui::Button::new("■ Stop Runtime"))
+                        .add_enabled(!is_stop, egui::Button::new("Stop Runtime"))
                         .clicked()
                     {
                         self.spawn_task(ctx, ActiveTask::Stop, "Stopping WSM/QEMU processes...", move |gen_id, tx| {
@@ -733,7 +912,7 @@ impl eframe::App for DarwiniteApp {
 
                     let is_gpu = self.active_task == Some(ActiveTask::CheckGpu);
                     if ui
-                        .add_enabled(!is_gpu, egui::Button::new("🖥 Check GPU"))
+                        .add_enabled(!is_gpu, egui::Button::new("Check GPU"))
                         .clicked()
                     {
                         let addr = self.addr.clone();
@@ -759,7 +938,7 @@ impl eframe::App for DarwiniteApp {
 
                     let is_update = self.active_task == Some(ActiveTask::UpdateWsm);
                     if ui
-                        .add_enabled(!is_update, egui::Button::new("↻ Update WSM"))
+                        .add_enabled(!is_update, egui::Button::new("Update WSM"))
                         .clicked()
                     {
                         self.spawn_task(
@@ -795,7 +974,7 @@ impl eframe::App for DarwiniteApp {
                         );
                     }
 
-                    if ui.button("📂 Open Guest Folder").clicked() {
+                    if ui.button("Open Guest Folder").clicked() {
                         self.open_guest_installer_folder();
                     }
                 });
@@ -808,14 +987,14 @@ impl eframe::App for DarwiniteApp {
                     if ui
                         .add_enabled(
                             !self.download_active,
-                            egui::Button::new("⬇ Download & Install macOS Runtime"),
+                            egui::Button::new("Download & Install macOS Runtime"),
                         )
                         .clicked()
                     {
                         self.start_wsm_download(ctx);
                     }
                     if ui
-                        .add_enabled(self.download_active, egui::Button::new("✕ Cancel"))
+                        .add_enabled(self.download_active, egui::Button::new("Cancel"))
                         .clicked()
                     {
                         self.download_cancel.store(true, Ordering::Relaxed);
@@ -826,7 +1005,7 @@ impl eframe::App for DarwiniteApp {
                 if let Some((done, total, pct)) = self.download_progress {
                     let label = match total {
                         Some(t) if t > 0 => format!(
-                            "{pct:.1}% — {:.1} MB / {:.1} MB",
+                            "{pct:.1}% - {:.1} MB / {:.1} MB",
                             done as f64 / 1_048_576.0,
                             t as f64 / 1_048_576.0
                         ),
@@ -839,7 +1018,7 @@ impl eframe::App for DarwiniteApp {
                     );
                 } else if let Some((bytes, total, pct)) = self.macos_disk_progress {
                     let label = format!(
-                        "macOS Image: {pct:.1}% — {:.2} GB / {:.2} GB",
+                        "macOS Image: {pct:.1}% - {:.2} GB / {:.2} GB",
                         bytes as f64 / 1_073_741_824.0,
                         total as f64 / 1_073_741_824.0
                     );
@@ -847,270 +1026,272 @@ impl eframe::App for DarwiniteApp {
                 } else {
                     ui.add(
                         egui::ProgressBar::new(0.0)
-                            .text("Ready — click 'Download & Install macOS Runtime' to begin"),
+                            .text("Ready - click 'Download & Install macOS Runtime' to begin"),
                     );
                 }
             });
 
-            // 2. macOS Apps & File Bridge Card
-            card_frame(ui, |ui| {
-                ui.label(egui::RichText::new("macOS Apps & File Bridge").strong());
+            // 2. Two-column middle row: macOS Apps & File Bridge | macOS Top Menu Bar Mirror
+            ui.columns(2, |cols| {
+                // Left column: macOS Apps & File Bridge
+                card_frame(&mut cols[0], |ui| {
+                    ui.label(egui::RichText::new("macOS Apps & File Bridge").strong());
 
-                egui::Grid::new("apps_grid")
-                    .num_columns(3)
-                    .spacing([10.0, 8.0])
-                    .show(ui, |ui| {
-                        for (idx, &(label, app_name)) in QUICK_APPS.iter().enumerate() {
-                            let is_launching =
-                                matches!(&self.active_task, Some(ActiveTask::LaunchApp(a)) if a == app_name);
-                            if ui
-                                .add_enabled(
-                                    !is_launching,
-                                    egui::Button::new(label).min_size(egui::vec2(165.0, 32.0)),
-                                )
-                                .clicked()
-                            {
-                                self.launch_app(ctx, app_name.to_string());
+                    egui::Grid::new("apps_grid")
+                        .num_columns(3)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            for (idx, &(label, app_name)) in QUICK_APPS.iter().enumerate() {
+                                let is_launching =
+                                    matches!(&self.active_task, Some(ActiveTask::LaunchApp(a)) if a == app_name);
+                                if ui
+                                    .add_enabled(
+                                        !is_launching,
+                                        egui::Button::new(label).min_size(egui::vec2(128.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.launch_app(ctx, app_name.to_string());
+                                }
+                                if idx % 3 == 2 {
+                                    ui.end_row();
+                                }
                             }
-                            if idx % 3 == 2 {
-                                ui.end_row();
-                            }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("App:");
+                        let custom_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_app)
+                                .hint_text("TextEdit, Activity Monitor")
+                                .desired_width(145.0),
+                        );
+                        let enter_pressed = custom_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        let can_launch = !self.custom_app.trim().is_empty();
+                        let is_launching = matches!(&self.active_task, Some(ActiveTask::LaunchApp(_)));
+                        if ui.add_enabled(can_launch && !is_launching, egui::Button::new("Launch")).clicked()
+                            || (enter_pressed && can_launch && !is_launching)
+                        {
+                            let app_name = self.custom_app.trim().to_string();
+                            self.launch_app(ctx, app_name);
                         }
-                    });
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Custom App:");
-                    let custom_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.custom_app)
-                            .hint_text("e.g. TextEdit, Activity Monitor")
-                            .desired_width(210.0),
-                    );
-                    let enter_pressed = custom_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                    let can_launch = !self.custom_app.trim().is_empty();
-                    let is_launching = matches!(&self.active_task, Some(ActiveTask::LaunchApp(_)));
-                    if ui.add_enabled(can_launch && !is_launching, egui::Button::new("Launch")).clicked()
-                        || (enter_pressed && can_launch && !is_launching)
-                    {
-                        let app_name = self.custom_app.trim().to_string();
-                        self.launch_app(ctx, app_name);
-                    }
-
-                    ui.separator();
-
-                    let is_opening_file = self.active_task == Some(ActiveTask::OpenFile);
-                    if ui
-                        .add_enabled(!is_opening_file, egui::Button::new("📄 Open Windows File in macOS..."))
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            let win_str = path.to_string_lossy().into_owned();
-                            match translate_win_to_mac_path(&win_str) {
-                                Ok(mac_path) => {
-                                    let addr = self.addr.clone();
-                                    let transport = self.transport;
-                                    self.spawn_task(
-                                        ctx,
-                                        ActiveTask::OpenFile,
-                                        &format!("Opening {mac_path} on macOS..."),
-                                        move |gen_id, tx| match send_command(
-                                            &addr,
-                                            transport,
-                                            &GuestCommand::OpenPath {
-                                                mac_path: mac_path.clone(),
+                        let is_opening_file = self.active_task == Some(ActiveTask::OpenFile);
+                        if ui
+                            .add_enabled(!is_opening_file, egui::Button::new("Open File..."))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                let win_str = path.to_string_lossy().into_owned();
+                                match translate_win_to_mac_path(&win_str) {
+                                    Ok(mac_path) => {
+                                        let addr = self.addr.clone();
+                                        let transport = self.transport;
+                                        self.spawn_task(
+                                            ctx,
+                                            ActiveTask::OpenFile,
+                                            &format!("Opening {mac_path} on macOS..."),
+                                            move |gen_id, tx| match send_command(
+                                                &addr,
+                                                transport,
+                                                &GuestCommand::OpenPath {
+                                                    mac_path: mac_path.clone(),
+                                                },
+                                            ) {
+                                                Ok((GuestResponse::Ok { .. }, _)) => {
+                                                    let _ = tx.send(AppEvent::Log {
+                                                        gen_id,
+                                                        level: LogLevel::Success,
+                                                        text: format!("Opened on macOS: {mac_path}"),
+                                                    });
+                                                }
+                                                Ok((GuestResponse::Error { message }, _)) => {
+                                                    let _ = tx.send(AppEvent::Log {
+                                                        gen_id,
+                                                        level: LogLevel::Error,
+                                                        text: format!("Failed to open {mac_path}: {message}"),
+                                                    });
+                                                }
+                                                Ok((other, _)) => {
+                                                    let _ = tx.send(AppEvent::Log {
+                                                        gen_id,
+                                                        level: LogLevel::Warn,
+                                                        text: format!("Unexpected response: {other:?}"),
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    let _ = tx.send(AppEvent::Log {
+                                                        gen_id,
+                                                        level: LogLevel::Error,
+                                                        text: format!("Error opening file: {err:#}"),
+                                                    });
+                                                }
                                             },
-                                        ) {
-                                            Ok((GuestResponse::Ok { .. }, _)) => {
-                                                let _ = tx.send(AppEvent::Log {
-                                                    gen_id,
-                                                    level: LogLevel::Success,
-                                                    text: format!("Opened on macOS: {mac_path}"),
-                                                });
-                                            }
-                                            Ok((GuestResponse::Error { message }, _)) => {
-                                                let _ = tx.send(AppEvent::Log {
-                                                    gen_id,
-                                                    level: LogLevel::Error,
-                                                    text: format!("Failed to open {mac_path}: {message}"),
-                                                });
-                                            }
-                                            Ok((other, _)) => {
-                                                let _ = tx.send(AppEvent::Log {
-                                                    gen_id,
-                                                    level: LogLevel::Warn,
-                                                    text: format!("Unexpected response: {other:?}"),
-                                                });
-                                            }
-                                            Err(err) => {
-                                                let _ = tx.send(AppEvent::Log {
-                                                    gen_id,
-                                                    level: LogLevel::Error,
-                                                    text: format!("Error opening file: {err:#}"),
-                                                });
-                                            }
-                                        },
-                                    );
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.push_log(LogLevel::Error, format!("Path translation error: {err:#}"));
+                                    }
                                 }
-                                Err(err) => {
-                                    self.push_log(LogLevel::Error, format!("Path translation error: {err:#}"));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-
-            // 3. macOS Top Menu Bar Mirror Card
-            card_frame(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("macOS Top Menu Bar Mirror").strong());
-                    if !self.active_app_name.is_empty() {
-                        pill_badge(
-                            ui,
-                            &format!("Active: {}", self.active_app_name),
-                            egui::Color32::from_rgb(56, 89, 138),
-                        );
-                    }
-                    let is_refresh_menus = self.active_task == Some(ActiveTask::RefreshMenus);
-                    if ui
-                        .add_enabled(!is_refresh_menus, egui::Button::new("↻ Refresh Active App Menus"))
-                        .clicked()
-                    {
-                        let addr = self.addr.clone();
-                        let transport = self.transport;
-                        self.spawn_task(
-                            ctx,
-                            ActiveTask::RefreshMenus,
-                            "Fetching active macOS menu bar...",
-                            move |gen_id, tx| match send_command(
-                                &addr,
-                                transport,
-                                &GuestCommand::GetActiveMenuBar,
-                            ) {
-                                Ok((GuestResponse::MenuBar { app_name, menus }, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Success,
-                                        text: format!(
-                                            "Active app '{app_name}' menus: {}",
-                                            menus.join(", ")
-                                        ),
-                                    });
-                                    let _ = tx.send(AppEvent::MenuBarUpdated {
-                                        gen_id,
-                                        app_name,
-                                        menus,
-                                    });
-                                }
-                                Ok((GuestResponse::Error { message }, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Error,
-                                        text: format!("Menu error: {message}"),
-                                    });
-                                }
-                                Ok((other, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Warn,
-                                        text: format!("Unexpected response: {other:?}"),
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Error,
-                                        text: format!("Menu fetch failed: {err:#}"),
-                                    });
-                                }
-                            },
-                        );
-                    }
-                });
-
-                if !self.active_menus.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for menu in &self.active_menus {
-                            let selected = self.menu_input == *menu;
-                            if ui.selectable_label(selected, menu).clicked() {
-                                self.menu_input = menu.clone();
                             }
                         }
                     });
-                } else {
-                    ui.label(
-                        egui::RichText::new("Click 'Refresh Active App Menus' to inspect and click macOS menu items.")
-                            .weak(),
-                    );
-                }
+                });
 
-                ui.horizontal(|ui| {
-                    ui.label("Menu:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.menu_input)
-                            .hint_text("File")
-                            .desired_width(130.0),
-                    );
-                    ui.label("Item:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.menu_item_input)
-                            .hint_text("New Window")
-                            .desired_width(180.0),
-                    );
-                    let is_trigger = self.active_task == Some(ActiveTask::TriggerMenu);
-                    let can_trigger = !is_trigger
-                        && !self.menu_input.trim().is_empty()
-                        && !self.menu_item_input.trim().is_empty();
-                    if ui.add_enabled(can_trigger, egui::Button::new("Trigger")).clicked() {
-                        let addr = self.addr.clone();
-                        let transport = self.transport;
-                        let menu = self.menu_input.trim().to_string();
-                        let item = self.menu_item_input.trim().to_string();
-                        self.spawn_task(
-                            ctx,
-                            ActiveTask::TriggerMenu,
-                            &format!("Clicking '{menu} -> {item}'..."),
-                            move |gen_id, tx| match send_command(
-                                &addr,
-                                transport,
-                                &GuestCommand::TriggerMenuItem {
-                                    menu: menu.clone(),
-                                    item: item.clone(),
+                // Right column: macOS Top Menu Bar Mirror
+                card_frame(&mut cols[1], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("macOS Top Menu Bar Mirror").strong());
+                        if !self.active_app_name.is_empty() {
+                            pill_badge(
+                                ui,
+                                &format!("Active: {}", self.active_app_name),
+                                egui::Color32::from_rgb(56, 89, 138),
+                            );
+                        }
+                        let is_refresh_menus = self.active_task == Some(ActiveTask::RefreshMenus);
+                        if ui
+                            .add_enabled(!is_refresh_menus, egui::Button::new("Refresh Menus"))
+                            .clicked()
+                        {
+                            let addr = self.addr.clone();
+                            let transport = self.transport;
+                            self.spawn_task(
+                                ctx,
+                                ActiveTask::RefreshMenus,
+                                "Fetching active macOS menu bar...",
+                                move |gen_id, tx| match send_command(
+                                    &addr,
+                                    transport,
+                                    &GuestCommand::GetActiveMenuBar,
+                                ) {
+                                    Ok((GuestResponse::MenuBar { app_name, menus }, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Success,
+                                            text: format!(
+                                                "Active app '{app_name}' menus: {}",
+                                                menus.join(", ")
+                                            ),
+                                        });
+                                        let _ = tx.send(AppEvent::MenuBarUpdated {
+                                            gen_id,
+                                            app_name,
+                                            menus,
+                                        });
+                                    }
+                                    Ok((GuestResponse::Error { message }, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Error,
+                                            text: format!("Menu error: {message}"),
+                                        });
+                                    }
+                                    Ok((other, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Warn,
+                                            text: format!("Unexpected response: {other:?}"),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Error,
+                                            text: format!("Menu fetch failed: {err:#}"),
+                                        });
+                                    }
                                 },
-                            ) {
-                                Ok((GuestResponse::Ok { .. }, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Success,
-                                        text: format!("Triggered menu item: {menu} -> {item}"),
-                                    });
+                            );
+                        }
+                    });
+
+                    if !self.active_menus.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for menu in &self.active_menus {
+                                let selected = self.menu_input == *menu;
+                                if ui.selectable_label(selected, menu).clicked() {
+                                    self.menu_input = menu.clone();
                                 }
-                                Ok((GuestResponse::Error { message }, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Error,
-                                        text: format!("Menu trigger error: {message}"),
-                                    });
-                                }
-                                Ok((other, _)) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Warn,
-                                        text: format!("Unexpected response: {other:?}"),
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = tx.send(AppEvent::Log {
-                                        gen_id,
-                                        level: LogLevel::Error,
-                                        text: format!("Failed to trigger menu item: {err:#}"),
-                                    });
-                                }
-                            },
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Click 'Refresh Menus' to inspect and click macOS menu items.")
+                                .weak(),
                         );
                     }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Menu:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.menu_input)
+                                .hint_text("File")
+                                .desired_width(100.0),
+                        );
+                        ui.label("Item:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.menu_item_input)
+                                .hint_text("New Window")
+                                .desired_width(130.0),
+                        );
+                        let is_trigger = self.active_task == Some(ActiveTask::TriggerMenu);
+                        let can_trigger = !is_trigger
+                            && !self.menu_input.trim().is_empty()
+                            && !self.menu_item_input.trim().is_empty();
+                        if ui.add_enabled(can_trigger, egui::Button::new("Trigger")).clicked() {
+                            let addr = self.addr.clone();
+                            let transport = self.transport;
+                            let menu = self.menu_input.trim().to_string();
+                            let item = self.menu_item_input.trim().to_string();
+                            self.spawn_task(
+                                ctx,
+                                ActiveTask::TriggerMenu,
+                                &format!("Clicking '{menu} -> {item}'..."),
+                                move |gen_id, tx| match send_command(
+                                    &addr,
+                                    transport,
+                                    &GuestCommand::TriggerMenuItem {
+                                        menu: menu.clone(),
+                                        item: item.clone(),
+                                    },
+                                ) {
+                                    Ok((GuestResponse::Ok { .. }, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Success,
+                                            text: format!("Triggered menu item: {menu} -> {item}"),
+                                        });
+                                    }
+                                    Ok((GuestResponse::Error { message }, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Error,
+                                            text: format!("Menu trigger error: {message}"),
+                                        });
+                                    }
+                                    Ok((other, _)) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Warn,
+                                            text: format!("Unexpected response: {other:?}"),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(AppEvent::Log {
+                                            gen_id,
+                                            level: LogLevel::Error,
+                                            text: format!("Failed to trigger menu item: {err:#}"),
+                                        });
+                                    }
+                                },
+                            );
+                        }
+                    });
                 });
             });
 
@@ -1159,6 +1340,85 @@ impl eframe::App for DarwiniteApp {
                     });
             });
         });
+
+        self.render_info_modal(ctx);
+    }
+}
+
+impl DarwiniteApp {
+    fn render_info_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut active_tab) = self.open_modal else {
+            return;
+        };
+
+        let mut open = true;
+        egui::Window::new("About Darwinite")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut active_tab, InfoModal::Credits, "Credits & Thanks");
+                    ui.selectable_value(&mut active_tab, InfoModal::Privacy, "Privacy");
+                    ui.selectable_value(&mut active_tab, InfoModal::Terms, "Terms");
+                    ui.selectable_value(&mut active_tab, InfoModal::Security, "Security");
+                });
+                ui.separator();
+
+                match active_tab {
+                    InfoModal::Credits => {
+                        ui.heading("Credits & Thanks");
+                        ui.label("Developer: JOJIN JOHN (jojinn1709@gmail.com)");
+                        ui.horizontal(|ui| {
+                            ui.hyperlink_to("GitHub", "https://github.com/jojin1709");
+                            ui.hyperlink_to("LinkedIn", "https://www.linkedin.com/in/jojin-john/");
+                            ui.hyperlink_to("Sponsor", "https://github.com/sponsors/jojin1709");
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Special Thanks:").strong());
+                        ui.label("- mxhm11cr — creator of WSM (Windows Subsystem for macOS)");
+                        ui.label("- Rust & Ferris the Crab community");
+                        ui.label("- Open-source crates: eframe / egui, clap, sysinfo, ureq, rfd, serde, image, getrandom");
+                    }
+                    InfoModal::Privacy => {
+                        ui.heading("Privacy Policy");
+                        ui.label("- Darwinite is 100% local-first with zero telemetry, analytics, or tracking.");
+                        ui.label("- Network requests are only made to GitHub (api.github.com) when checking for Darwinite or WSM updates.");
+                        ui.label("- All host-to-guest IPC stays strictly on your PC (127.0.0.1:49221 or %USERPROFILE%\\.darwinite\\ipc).");
+                        ui.label("- Local state is limited to wsm_version.txt and auth.token in %USERPROFILE%\\.darwinite.");
+                    }
+                    InfoModal::Terms => {
+                        ui.heading("Terms of Use (Source-Available License v1.0)");
+                        ui.label("Copyright (c) 2026 JOJIN JOHN. All Rights Reserved.");
+                        ui.add_space(4.0);
+                        ui.label("- You may download, compile, and run Darwinite for personal, non-commercial use.");
+                        ui.label("- Copying, reusing, modifying, redistributing, or selling the source code or binaries without written permission is strictly prohibited.");
+                        ui.label("- Unauthorized copying or redistribution may result in DMCA takedowns, platform bans, and legal action.");
+                    }
+                    InfoModal::Security => {
+                        ui.heading("Security Architecture");
+                        ui.label("- 32-byte CSPRNG IPC Token (%USERPROFILE%\\.darwinite\\ipc\\auth.token) verified in constant time by darwinited.");
+                        ui.label("- Strict guest sanitization blocks OpenApp flag injection ('-') and OpenPath traversal ('..', null/control bytes, symlinks).");
+                        ui.label("- NTFS ACL lockdown (icacls) restricts IPC folder access to your Windows user.");
+                        ui.label("- WSM Security Shield alerts when wsmd.exe (127.0.0.1:17421) is active in WSM <= 0.2.4.");
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        self.open_modal = None;
+                    }
+                });
+            });
+
+        if !open {
+            self.open_modal = None;
+        } else if self.open_modal.is_some() {
+            self.open_modal = Some(active_tab);
+        }
     }
 }
 
@@ -1194,12 +1454,16 @@ fn configure_style(ctx: &egui::Context) {
 }
 
 fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
     egui::Frame::none()
         .fill(egui::Color32::from_rgb(24, 27, 32)) // #181B20
         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 43, 51))) // #262B33
         .rounding(8.0)
         .inner_margin(12.0)
-        .show(ui, add_contents);
+        .show(ui, |ui| {
+            ui.set_min_width((width - 24.0).max(120.0));
+            add_contents(ui);
+        });
     ui.add_space(6.0);
 }
 

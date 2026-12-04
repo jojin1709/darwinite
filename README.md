@@ -38,7 +38,7 @@
 - **Solves WSM's Missing Menu Bar** — Inspects the active macOS app's top menu bar (`darwinite menu`) and triggers any menu item (`darwinite click-menu`) using native `osascript` System Events.
 - **Seamless Windows ↔ macOS File Bridge** — Converts Windows paths (including `\\?\` extended-length prefixes) into `~/Windows/<Drive>/...` and opens Windows files directly in their default macOS apps.
 - **Built-In WSM Self-Updater** — Checks `mxhm11cr/WSM` on GitHub for new `WSM-Setup-*.exe` releases and downloads/launches the installer (`darwinite update-wsm --install`).
-- **Native Desktop GUI (`darwinite-gui.exe`)** — Modern dark-slate `eframe`/`egui` control center with live WSM/macOS status badges, quick app launcher, menu bar mirror, GPU console, and a `0%–100%` streaming **macOS Runtime Provisioner** (`--auto-init`).
+- **Native Desktop GUI (`darwinite-gui.exe`)** — Modern dark-slate `eframe`/`egui` control center with live WSM/macOS status badges, quick app launcher, menu bar mirror, GPU console, `0%–100%` streaming **macOS Runtime Provisioner** (`--auto-init`), built-in **Darwinite Self-Updater**, and **Credits / Privacy / Terms / Security** views.
 - **One-Click Installers** — `darwinite-Setup.exe` (Inno Setup with optional post-install `--auto-init`), [install-host.ps1](scripts/install-host.ps1) for Windows, and [install-guest.command](scripts/install-guest.command) LaunchAgent bundle for macOS.
 
 ---
@@ -145,7 +145,7 @@ Every push and pull request runs [.github/workflows/build.yml](.github/workflows
 
 **darwinite** is **source-available** under the **[darwinite Source-Available License v1.0](LICENSE)** (*All Rights Reserved — You may download and run it for personal use only. Copying, reusing, modifying, or redistributing the code is strictly prohibited and may result in DMCA takedowns, platform bans, and legal action.*).
 
-- [LICENSE](LICENSE) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
+- [LICENSE](LICENSE) · [TERMS.md](TERMS.md) · [PRIVACY.md](PRIVACY.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
 
 <p align="center">
   <sub>Developed by <strong>JOJIN JOHN</strong> · <a href="mailto:jojinn1709@gmail.com">jojinn1709@gmail.com</a> · <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></sub>

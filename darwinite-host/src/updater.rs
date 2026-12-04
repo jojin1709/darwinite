@@ -10,7 +10,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const WSM_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/mxhm11cr/WSM/releases/latest";
+const DARWINITE_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/jojin1709/darwinite/releases/latest";
 const USER_AGENT: &str = "darwinite-cli";
+
+/// Information about a newer `darwinite` release on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DarwiniteRelease {
+    pub tag_name: String,
+    pub setup_url: String,
+    pub setup_name: String,
+    pub release_url: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsmRelease {
@@ -124,6 +135,65 @@ where
         &mut on_progress,
     )?;
     write_installed_version(&release.tag_name)?;
+    Ok(dest)
+}
+
+/// Check `https://api.github.com/repos/jojin1709/darwinite/releases/latest` for a newer
+/// `darwinite` release than the compiled `CARGO_PKG_VERSION`. Fails silently (`None`) if offline.
+pub fn check_darwinite_update() -> Option<DarwiniteRelease> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(1500))
+        .timeout_read(Duration::from_millis(2000))
+        .build();
+
+    let resp = agent
+        .get(DARWINITE_LATEST_RELEASE_URL)
+        .set("User-Agent", USER_AGENT)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+
+    let gh: GithubRelease = resp.into_json().ok()?;
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(&gh.tag_name, Some(current)) {
+        return None;
+    }
+
+    let asset = gh
+        .assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case("darwinite-Setup.exe"))
+        .or_else(|| None)?;
+
+    Some(DarwiniteRelease {
+        tag_name: gh.tag_name.clone(),
+        setup_url: asset.browser_download_url,
+        setup_name: asset.name,
+        release_url: format!(
+            "https://github.com/jojin1709/darwinite/releases/tag/{}",
+            gh.tag_name
+        ),
+    })
+}
+
+/// Download `darwinite-Setup.exe` for `rel` into `%USERPROFILE%\Downloads\` with progress.
+pub fn download_darwinite_setup_with_progress<F>(
+    rel: &DarwiniteRelease,
+    cancel_flag: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, Option<u64>, f32),
+{
+    let downloads_dir = downloads_dir()?;
+    fs::create_dir_all(&downloads_dir).with_context(|| {
+        format!(
+            "failed to create Downloads directory: {}",
+            downloads_dir.display()
+        )
+    })?;
+    let dest = downloads_dir.join(&rel.setup_name);
+    download_with_progress(&rel.setup_url, &dest, Some(cancel_flag), &mut on_progress)?;
     Ok(dest)
 }
 

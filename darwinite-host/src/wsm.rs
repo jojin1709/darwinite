@@ -79,14 +79,16 @@ pub fn check_wsm_api_exposure() -> WsmSecurityStatus {
 
     let ipc_token_present = auth_token_path().map(|p| p.is_file()).unwrap_or(false);
 
-    let firewall_blocking_browser = Command::new("netsh")
-        .args([
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            "name=Block-WSM-Local-API",
-        ])
+    let mut netsh_cmd = Command::new("netsh");
+    netsh_cmd.args([
+        "advfirewall",
+        "firewall",
+        "show",
+        "rule",
+        "name=Block-WSM-Local-API",
+    ]);
+    crate::configure_background_command(&mut netsh_cmd);
+    let firewall_blocking_browser = netsh_cmd
         .output()
         .ok()
         .map(|out| out.status.success());
@@ -112,9 +114,12 @@ pub fn lock_down_ipc_permissions() -> Result<String> {
     if let Some(username) = env::var_os("USERNAME") {
         let user_str = username.to_string_lossy();
         let grant_arg = format!("{user_str}:(OI)(CI)F");
-        let out = Command::new("icacls")
+        let mut icacls_cmd = Command::new("icacls");
+        icacls_cmd
             .arg(&ipc_dir)
-            .args(["/inheritance:r", "/grant:r", &grant_arg])
+            .args(["/inheritance:r", "/grant:r", &grant_arg]);
+        crate::configure_background_command(&mut icacls_cmd);
+        let out = icacls_cmd
             .output()
             .with_context(|| format!("failed to run icacls on {}", ipc_dir.display()))?;
         if !out.status.success() {
@@ -444,10 +449,10 @@ fn find_wsm_in_uninstall_registry() -> Option<PathBuf> {
     ];
 
     for root_key in keys {
-        let output = Command::new("reg")
-            .args(["query", root_key, "/s", "/f", "WSM", "/d"])
-            .output()
-            .ok()?;
+        let mut reg_cmd = Command::new("reg");
+        reg_cmd.args(["query", root_key, "/s", "/f", "WSM", "/d"]);
+        crate::configure_background_command(&mut reg_cmd);
+        let output = reg_cmd.output().ok()?;
         if !output.status.success() {
             continue;
         }
