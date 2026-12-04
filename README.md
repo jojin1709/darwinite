@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/darwinite.png" width="120" height="120" alt="darwinite Logo" />
+</p>
+
 <h1 align="center">darwinite</h1>
 
 <p align="center"><em>Zero-overhead host-to-guest bridge for WSM (Windows Subsystem for macOS).</em></p>
@@ -34,7 +38,8 @@
 - **Solves WSM's Missing Menu Bar** — Inspects the active macOS app's top menu bar (`darwinite menu`) and triggers any menu item (`darwinite click-menu`) using native `osascript` System Events.
 - **Seamless Windows ↔ macOS File Bridge** — Converts Windows paths (including `\\?\` extended-length prefixes) into `~/Windows/<Drive>/...` and opens Windows files directly in their default macOS apps.
 - **Built-In WSM Self-Updater** — Checks `mxhm11cr/WSM` on GitHub for new `WSM-Setup-*.exe` releases and downloads/launches the installer (`darwinite update-wsm --install`).
-- **One-Click Installers** — Includes [install-host.ps1](scripts/install-host.ps1) for Windows and a double-clickable [install-guest.command](scripts/install-guest.command) LaunchAgent bundle for macOS.
+- **Native Desktop GUI (`darwinite-gui.exe`)** — Modern dark-slate `eframe`/`egui` control center with live WSM/macOS status badges, quick app launcher, menu bar mirror, GPU console, and a `0%–100%` streaming **macOS Runtime Provisioner** (`--auto-init`).
+- **One-Click Installers** — `darwinite-Setup.exe` (Inno Setup with optional post-install `--auto-init`), [install-host.ps1](scripts/install-host.ps1) for Windows, and [install-guest.command](scripts/install-guest.command) LaunchAgent bundle for macOS.
 
 ---
 
@@ -106,6 +111,7 @@ darwinite stop
 | `exec` | Run a shell command inside macOS via `/bin/zsh -c` | `darwinite exec "sw_vers && uname -a"` |
 | `menu` | Display the active macOS application's top menu bar items | `darwinite menu` |
 | `click-menu` | Trigger a menu bar item on the active macOS application | `darwinite click-menu File "New Window"` |
+| `gpu` | Inspect Windows Vulkan GPU and macOS guest Metal capabilities | `darwinite gpu` |
 | `update-wsm` | Check GitHub for the latest `WSM-Setup-*.exe` release (`--install` downloads & runs it) | `darwinite update-wsm --install` |
 
 Global options: `--transport <auto|tcp|fs>` (`DARWINITE_TRANSPORT`), `--addr <HOST:PORT>` (`DARWINITE_ADDR`, default `127.0.0.1:49221`).
@@ -116,7 +122,7 @@ Global options: `--transport <auto|tcp|fs>` (`DARWINITE_TRANSPORT`), `--addr <HO
 
 Every push and pull request runs [.github/workflows/build.yml](.github/workflows/build.yml) and uploads:
 
-- **`darwinite-windows-x86_64`**: `darwinite.exe` built on `windows-latest`.
+- **`darwinite-windows-x86_64`**: `darwinite-Setup.exe` (Inno Setup installer), `darwinite-gui.exe`, `darwinite.exe`, and `darwinite-windows-x86_64.zip` built on `windows-latest`.
 - **`darwinite-macos-universal`**: Ready-to-install bundle (`darwinited` universal binary for `x86_64` + `aarch64` via `lipo`, `install-guest.command`, and `com.darwinite.guest.plist`) built on `macos-latest`.
 
 ---
@@ -124,7 +130,7 @@ Every push and pull request runs [.github/workflows/build.yml](.github/workflows
 ## Sponsors
 
 <p align="center">
-  <strong>darwinite</strong> is free and open-source. If it improved your WSM workflow or saved you time, please consider sponsoring development.<br>
+  <strong>darwinite</strong> is free for personal use (source-available). If it improved your WSM workflow or saved you time, please consider sponsoring development.<br>
   Your support helps cover testing hardware, code-signing, and new features.
 </p>
 
