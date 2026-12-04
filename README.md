@@ -145,7 +145,7 @@ Every push and pull request runs [.github/workflows/build.yml](.github/workflows
 
 **darwinite** is **source-available** under the **[darwinite Source-Available License v1.0](LICENSE)** (*All Rights Reserved — You may download and run it for personal use only. Copying, reusing, modifying, or redistributing the code is strictly prohibited and may result in DMCA takedowns, platform bans, and legal action.*).
 
-- [LICENSE](LICENSE)
+- [LICENSE](LICENSE) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
 
 <p align="center">
   <sub>Developed by <strong>JOJIN JOHN</strong> · <a href="mailto:jojinn1709@gmail.com">jojinn1709@gmail.com</a> · <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></sub>
