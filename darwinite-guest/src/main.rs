@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use darwinite_proto::{
-    read_message, write_message, GuestCommand, GuestResponse, ProtoError, DEFAULT_GUEST_BIND,
+    constant_time_eq, read_message, write_message, GuestCommand, GuestEnvelope, GuestResponse,
+    ProtoError, DEFAULT_GUEST_BIND,
 };
 use std::env;
 use std::fs;
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
@@ -162,8 +163,8 @@ fn handle_client(stream: TcpStream) -> Result<()> {
     let mut reader = BufReader::new(stream);
 
     loop {
-        let cmd: GuestCommand = match read_message(&mut reader) {
-            Ok(cmd) => cmd,
+        let envelope: GuestEnvelope = match read_message(&mut reader) {
+            Ok(env) => env,
             Err(ProtoError::UnexpectedEof) => return Ok(()),
             Err(err) => {
                 let resp = GuestResponse::Error {
@@ -174,9 +175,40 @@ fn handle_client(stream: TcpStream) -> Result<()> {
             }
         };
 
-        let resp = dispatch_command(cmd);
+        let valid_tokens = load_valid_auth_tokens();
+        let resp = if is_authorized_token(&envelope.token, &valid_tokens) {
+            dispatch_command(envelope.command)
+        } else {
+            GuestResponse::Error {
+                message: "unauthorized: invalid or missing darwinite IPC token".to_string(),
+            }
+        };
         write_message(&mut writer, &resp)?;
     }
+}
+
+fn load_valid_auth_tokens() -> Vec<String> {
+    let mut tokens = Vec::new();
+    for ipc_dir in discover_ipc_dirs() {
+        let token_path = ipc_dir.join("auth.token");
+        if let Ok(content) = fs::read_to_string(&token_path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                tokens.push(trimmed.to_string());
+            }
+        }
+    }
+    tokens
+}
+
+fn is_authorized_token(provided: &str, valid_tokens: &[String]) -> bool {
+    let provided = provided.trim();
+    if provided.is_empty() || valid_tokens.is_empty() {
+        return false;
+    }
+    valid_tokens
+        .iter()
+        .any(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
 fn dispatch_command(cmd: GuestCommand) -> GuestResponse {
@@ -230,6 +262,9 @@ fn handle_ping() -> GuestResponse {
 }
 
 fn handle_open_app(name: &str) -> GuestResponse {
+    if let Err(reason) = validate_app_name(name) {
+        return GuestResponse::Error { message: reason };
+    }
     match run_command_capture("open", &["-a", name]) {
         Ok(out) => output_to_response("open -a", &out),
         Err(err) => GuestResponse::Error {
@@ -240,13 +275,79 @@ fn handle_open_app(name: &str) -> GuestResponse {
 
 fn handle_open_path(mac_path: &str) -> GuestResponse {
     let home = env::var("HOME").unwrap_or_default();
-    let expanded = expand_tilde(mac_path, &home);
-    match run_command_capture("open", &[&expanded]) {
+    let validated = match validate_mac_path(mac_path, &home) {
+        Ok(p) => p,
+        Err(reason) => return GuestResponse::Error { message: reason },
+    };
+    match run_command_capture("open", &[&validated]) {
         Ok(out) => output_to_response("open", &out),
         Err(err) => GuestResponse::Error {
-            message: format!("failed to execute open '{expanded}': {err}"),
+            message: format!("failed to execute open '{validated}': {err}"),
         },
     }
+}
+
+/// Validate `OpenApp` name: reject leading `-`, `..`, and any characters outside `[A-Za-z0-9 ._-]`.
+fn validate_app_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("invalid app name: cannot be empty".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("invalid app name: cannot start with '-'".to_string());
+    }
+    if name.contains("..") {
+        return Err("invalid app name: path traversal ('..') is not allowed".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+    {
+        return Err("invalid app name: contains disallowed characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validate `OpenPath` and expand `~`, ensuring no null/control chars, no `..`,
+/// and that the target stays inside `~/Windows` or `$HOME`.
+fn validate_mac_path(mac_path: &str, home: &str) -> std::result::Result<String, String> {
+    if mac_path.is_empty() {
+        return Err("invalid path: cannot be empty".to_string());
+    }
+    if mac_path.contains('\0') || mac_path.chars().any(|c| c.is_control()) {
+        return Err("invalid path: contains null byte or control characters".to_string());
+    }
+    if Path::new(mac_path)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("invalid path: parent directory traversal ('..') is not allowed".to_string());
+    }
+
+    let home_trimmed = home.trim_end_matches('/');
+    if home_trimmed.is_empty() {
+        return Err("invalid path: HOME directory is not set".to_string());
+    }
+
+    let expanded = expand_tilde(mac_path, home_trimmed);
+    let windows_root = format!("{home_trimmed}/Windows");
+    let inside_home = expanded == home_trimmed || expanded.starts_with(&format!("{home_trimmed}/"));
+    let inside_windows =
+        expanded == windows_root || expanded.starts_with(&format!("{windows_root}/"));
+
+    if !inside_home && !inside_windows {
+        return Err("invalid path: path must reside inside ~/Windows or $HOME".to_string());
+    }
+
+    // If both exist on disk, verify symlink resolution does not escape $HOME.
+    if let (Ok(canon_home), Ok(canon_target)) =
+        (fs::canonicalize(home_trimmed), fs::canonicalize(&expanded))
+    {
+        if !canon_target.starts_with(&canon_home) {
+            return Err("invalid path: symlink escapes allowed home directory".to_string());
+        }
+    }
+
+    Ok(expanded)
 }
 
 fn handle_run_shell(command: &str) -> GuestResponse {
@@ -405,5 +506,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_app_names_strictly() {
+        assert!(validate_app_name("Safari").is_ok());
+        assert!(validate_app_name("System Settings").is_ok());
+        assert!(validate_app_name("App_1.2-beta").is_ok());
+
+        assert!(validate_app_name("").is_err());
+        assert!(validate_app_name("-e").is_err());
+        assert!(validate_app_name("--args").is_err());
+        assert!(validate_app_name("../Safari").is_err());
+        assert!(validate_app_name("Safari; rm -rf /").is_err());
+        assert!(validate_app_name("Safari\n").is_err());
+    }
+
+    #[test]
+    fn validates_mac_paths_strictly() {
+        let home = "/Users/alice";
+        assert_eq!(
+            validate_mac_path("~/Windows/C/Users/Alice/doc.pdf", home).unwrap(),
+            "/Users/alice/Windows/C/Users/Alice/doc.pdf"
+        );
+        assert_eq!(
+            validate_mac_path("/Users/alice/Desktop/notes.txt", home).unwrap(),
+            "/Users/alice/Desktop/notes.txt"
+        );
+
+        assert!(validate_mac_path("", home).is_err());
+        assert!(validate_mac_path("~/Windows/../../etc/passwd", home).is_err());
+        assert!(validate_mac_path("/etc/passwd", home).is_err());
+        assert!(validate_mac_path("~/Windows/C/file\0.txt", home).is_err());
+        assert!(validate_mac_path("~/Windows/C/file\n.txt", home).is_err());
+    }
+
+    #[test]
+    fn authenticates_tokens_constant_time() {
+        let tokens = vec!["a".repeat(64)];
+        assert!(is_authorized_token(&"a".repeat(64), &tokens));
+        assert!(!is_authorized_token(&"b".repeat(64), &tokens));
+        assert!(!is_authorized_token("", &tokens));
+        assert!(!is_authorized_token(&"a".repeat(64), &[]));
     }
 }

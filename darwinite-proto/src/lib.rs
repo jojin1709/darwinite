@@ -34,6 +34,22 @@ pub enum GuestCommand {
     TriggerMenuItem { menu: String, item: String },
 }
 
+/// Authenticated wire envelope for TCP IPC between `darwinite` and `darwinited`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestEnvelope {
+    pub token: String,
+    pub command: GuestCommand,
+}
+
+/// Constant-time byte-slice comparison for IPC authentication tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 /// Responses sent from the macOS guest (`darwinited`) back to the Windows host (`darwinite`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -139,5 +155,22 @@ mod tests {
             let decoded: GuestResponse = read_message(&mut cursor).unwrap();
             assert_eq!(resp, decoded);
         }
+    }
+
+    #[test]
+    fn roundtrip_authenticated_envelope_and_constant_time_eq() {
+        let env = GuestEnvelope {
+            token: "0123456789abcdef".repeat(4),
+            command: GuestCommand::Ping,
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &env).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let decoded: GuestEnvelope = read_message(&mut cursor).unwrap();
+        assert_eq!(env, decoded);
+
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"short"));
     }
 }

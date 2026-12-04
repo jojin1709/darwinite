@@ -1,10 +1,13 @@
-use crate::ipc::{ensure_ipc_dirs, send_command, TransportMode, TransportUsed};
+use crate::ipc::{
+    auth_token_path, ensure_auth_token, ensure_ipc_dirs, send_command, TransportMode, TransportUsed,
+};
 use crate::updater;
 use anyhow::{Context, Result};
 use darwinite_proto::{GuestCommand, GuestResponse};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -42,6 +45,88 @@ pub struct StatusSnapshot {
     pub processes: Vec<WsmProcessInfo>,
     pub total_ram_mb: f64,
     pub guest: GuestStatus,
+}
+
+/// Local WSM API exposure and IPC hardening status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsmSecurityStatus {
+    pub wsmd_running: bool,
+    pub wsmd_port_exposed: bool,
+    pub ipc_token_present: bool,
+    pub firewall_blocking_browser: Option<bool>,
+}
+
+/// Check whether WSM's unauthenticated `127.0.0.1:17421` (`wsmd.exe`) local API is exposed,
+/// whether the Windows Firewall blocks browser access, and whether `darwinite` IPC token exists.
+pub fn check_wsm_api_exposure() -> WsmSecurityStatus {
+    let mut sys = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+    );
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+
+    let wsmd_running = sys.processes().values().any(|p| {
+        p.name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("wsmd")
+    });
+
+    let wsmd_port_exposed = "127.0.0.1:17421"
+        .parse::<SocketAddr>()
+        .ok()
+        .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok())
+        .is_some();
+
+    let ipc_token_present = auth_token_path().map(|p| p.is_file()).unwrap_or(false);
+
+    let firewall_blocking_browser = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=Block-WSM-Local-API",
+        ])
+        .output()
+        .ok()
+        .map(|out| out.status.success());
+
+    WsmSecurityStatus {
+        wsmd_running,
+        wsmd_port_exposed,
+        ipc_token_present,
+        firewall_blocking_browser,
+    }
+}
+
+/// Ensure `%USERPROFILE%\.darwinite\ipc` and `auth.token` exist and restrict NTFS ACLs
+/// to the current Windows user only.
+pub fn lock_down_ipc_permissions() -> Result<String> {
+    let (inbox, _) = ensure_ipc_dirs()?;
+    let ipc_dir = inbox
+        .parent()
+        .context("IPC inbox has no parent directory")?
+        .to_path_buf();
+    let _token = ensure_auth_token()?;
+
+    if let Some(username) = env::var_os("USERNAME") {
+        let user_str = username.to_string_lossy();
+        let grant_arg = format!("{user_str}:(OI)(CI)F");
+        let out = Command::new("icacls")
+            .arg(&ipc_dir)
+            .args(["/inheritance:r", "/grant:r", &grant_arg])
+            .output()
+            .with_context(|| format!("failed to run icacls on {}", ipc_dir.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("icacls failed: {}", stderr.trim());
+        }
+    }
+
+    Ok(format!(
+        "IPC token generated & NTFS permissions locked down to current user on {}",
+        ipc_dir.display()
+    ))
 }
 
 /// Collect a live snapshot of WSM/QEMU processes and `darwinited` connectivity.

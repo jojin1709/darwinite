@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
-use darwinite_proto::{read_message, write_message, GuestCommand, GuestResponse};
+use darwinite_proto::{read_message, write_message, GuestCommand, GuestEnvelope, GuestResponse};
 use std::collections::hash_map::RandomState;
 use std::env;
 use std::fs;
@@ -94,7 +94,47 @@ pub fn ensure_ipc_dirs() -> Result<(PathBuf, PathBuf)> {
     Ok((inbox, outbox))
 }
 
+/// Ensure `%USERPROFILE%\.darwinite\ipc\auth.token` exists with a 32-byte
+/// cryptographically random hex token (64 hex chars), returning the token.
+pub fn ensure_auth_token() -> Result<String> {
+    let ipc_dir = default_ipc_dir()?;
+    fs::create_dir_all(&ipc_dir)
+        .with_context(|| format!("failed to create IPC dir: {}", ipc_dir.display()))?;
+    let token_path = ipc_dir.join("auth.token");
+
+    if let Ok(existing) = fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw)
+        .map_err(|e| anyhow::anyhow!("failed to generate random IPC auth token: {e}"))?;
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+
+    fs::write(&token_path, format!("{hex}\n"))
+        .with_context(|| format!("failed to write auth token: {}", token_path.display()))?;
+    Ok(hex)
+}
+
+/// Return the expected path to `auth.token`.
+pub fn auth_token_path() -> Result<PathBuf> {
+    Ok(default_ipc_dir()?.join("auth.token"))
+}
+
 fn send_tcp(addr: &str, cmd: &GuestCommand, connect_timeout: Duration) -> Result<GuestResponse> {
+    let token = ensure_auth_token()?;
+    let envelope = GuestEnvelope {
+        token,
+        command: cmd.clone(),
+    };
+
     let socket_addr: SocketAddr = addr
         .parse()
         .with_context(|| format!("invalid socket address: {addr}"))?;
@@ -104,7 +144,7 @@ fn send_tcp(addr: &str, cmd: &GuestCommand, connect_timeout: Duration) -> Result
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
     let mut writer = stream.try_clone()?;
-    write_message(&mut writer, cmd).context("failed to send command to darwinited")?;
+    write_message(&mut writer, &envelope).context("failed to send command to darwinited")?;
 
     let mut reader = BufReader::new(stream);
     let resp: GuestResponse =

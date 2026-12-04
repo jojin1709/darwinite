@@ -4,7 +4,7 @@ use darwinite_host::gpu::{self, GpuDiagnostics};
 use darwinite_host::ipc::{send_command, TransportMode};
 use darwinite_host::path::translate_win_to_mac_path;
 use darwinite_host::updater;
-use darwinite_host::wsm::{self, GuestStatus, StatusSnapshot};
+use darwinite_host::wsm::{self, GuestStatus, StatusSnapshot, WsmSecurityStatus};
 use darwinite_proto::{GuestCommand, GuestResponse, DEFAULT_HOST_ADDR};
 use eframe::egui;
 use std::env;
@@ -33,6 +33,7 @@ enum ActiveTask {
     Init,
     Start,
     Stop,
+    LockDownIpc,
     CheckGpu,
     UpdateWsm,
     DownloadWsm,
@@ -48,6 +49,7 @@ impl ActiveTask {
             Self::Init => "Initializing WSM...".to_string(),
             Self::Start => "Starting WSM runtime...".to_string(),
             Self::Stop => "Stopping WSM...".to_string(),
+            Self::LockDownIpc => "Locking down IPC permissions...".to_string(),
             Self::CheckGpu => "Checking GPU...".to_string(),
             Self::UpdateWsm => "Checking WSM updates...".to_string(),
             Self::DownloadWsm => "Downloading WSM runtime...".to_string(),
@@ -75,6 +77,7 @@ struct LogEntry {
 
 enum AppEvent {
     StatusUpdated(StatusSnapshot),
+    SecurityUpdated(WsmSecurityStatus),
     DiskProgressUpdated(Option<(u64, u64, f32)>),
     DownloadProgress {
         gen_id: u64,
@@ -108,6 +111,7 @@ struct DarwiniteApp {
     addr: String,
     transport: TransportMode,
     status: Option<StatusSnapshot>,
+    security_status: Option<WsmSecurityStatus>,
     status_in_flight: bool,
     last_refresh: Instant,
 
@@ -140,6 +144,7 @@ impl DarwiniteApp {
             addr: DEFAULT_HOST_ADDR.to_string(),
             transport: TransportMode::Auto,
             status: None,
+            security_status: None,
             status_in_flight: false,
             last_refresh: Instant::now() - AUTO_REFRESH_INTERVAL,
             active_task: None,
@@ -196,8 +201,10 @@ impl DarwiniteApp {
 
         thread::spawn(move || {
             let snap = wsm::get_status_snapshot(&addr, transport);
+            let sec = wsm::check_wsm_api_exposure();
             let disk = wsm::get_macos_runtime_progress();
             let _ = tx.send(AppEvent::StatusUpdated(snap));
+            let _ = tx.send(AppEvent::SecurityUpdated(sec));
             let _ = tx.send(AppEvent::DiskProgressUpdated(disk));
             ctx.request_repaint();
         });
@@ -313,6 +320,9 @@ impl DarwiniteApp {
                 AppEvent::StatusUpdated(snap) => {
                     self.status = Some(snap);
                     self.status_in_flight = false;
+                }
+                AppEvent::SecurityUpdated(sec) => {
+                    self.security_status = Some(sec);
                 }
                 AppEvent::DiskProgressUpdated(disk) => {
                     self.macos_disk_progress = disk;
@@ -532,6 +542,107 @@ impl eframe::App for DarwiniteApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // 0. WSM Security Shield Warning Banner
+            if let Some(sec) = self.security_status.clone() {
+                if sec.wsmd_port_exposed || sec.wsmd_running {
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(56, 28, 28))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(220, 68, 68)))
+                        .rounding(8.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "⚠ WSM Security Shield: wsmd.exe (127.0.0.1:17421) is active",
+                                )
+                                .color(egui::Color32::from_rgb(254, 202, 202))
+                                .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Unauthenticated local APIs in WSM <= 0.2.4 are vulnerable to browser drive-by requests. Stop WSM when idle and lock down darwinite IPC permissions.",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(252, 165, 165)),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let is_stop = self.active_task == Some(ActiveTask::Stop);
+                                if ui
+                                    .add_enabled(!is_stop, egui::Button::new("■ Stop WSM When Idle"))
+                                    .clicked()
+                                {
+                                    self.spawn_task(
+                                        ctx,
+                                        ActiveTask::Stop,
+                                        "Stopping WSM/QEMU processes...",
+                                        move |gen_id, tx| match wsm::cmd_stop() {
+                                            Ok(()) => {
+                                                let _ = tx.send(AppEvent::Log {
+                                                    gen_id,
+                                                    level: LogLevel::Success,
+                                                    text: "WSM processes stopped.".to_string(),
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = tx.send(AppEvent::Log {
+                                                    gen_id,
+                                                    level: LogLevel::Error,
+                                                    text: format!("Stop failed: {err:#}"),
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+
+                                let is_lock = self.active_task == Some(ActiveTask::LockDownIpc);
+                                if ui
+                                    .add_enabled(!is_lock, egui::Button::new("🛡 Lock Down IPC Permissions"))
+                                    .clicked()
+                                {
+                                    self.spawn_task(
+                                        ctx,
+                                        ActiveTask::LockDownIpc,
+                                        "Locking down darwinite IPC token & NTFS permissions...",
+                                        move |gen_id, tx| match wsm::lock_down_ipc_permissions() {
+                                            Ok(msg) => {
+                                                let _ = tx.send(AppEvent::Log {
+                                                    gen_id,
+                                                    level: LogLevel::Success,
+                                                    text: msg,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                let _ = tx.send(AppEvent::Log {
+                                                    gen_id,
+                                                    level: LogLevel::Error,
+                                                    text: format!("IPC lockdown failed: {err:#}"),
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+
+                                let fw_label = match sec.firewall_blocking_browser {
+                                    Some(true) => "Firewall Rule: Active",
+                                    Some(false) => "Firewall Rule: Not Set",
+                                    None => "Firewall Rule: Unknown",
+                                };
+                                let token_label = if sec.ipc_token_present {
+                                    "IPC Token: Present"
+                                } else {
+                                    "IPC Token: Missing"
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{token_label} · {fw_label}"))
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+
             // 1. Runtime Controls Card
             card_frame(ui, |ui| {
                 ui.label(egui::RichText::new("Runtime Controls").strong());
