@@ -1,0 +1,16 @@
+[package]
+name = "darwinite-guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight macOS guest daemon (darwinited) for WSM host-guest bridge"
+
+[[bin]]
+name = "darwinited"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+darwinite-proto = { path = "../darwinite-proto" }
+serde_json.workspace = true

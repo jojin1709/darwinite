@@ -1,0 +1,20 @@
+[package]
+name = "darwinite-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Windows CLI host bridge for WSM (Windows Subsystem for macOS)"
+
+[[bin]]
+name = "darwinite"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+darwinite-proto = { path = "../darwinite-proto" }
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+ureq = { version = "2", features = ["json"] }

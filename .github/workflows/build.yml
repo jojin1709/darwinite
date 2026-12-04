@@ -1,0 +1,67 @@
+name: Build darwinite
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-windows:
+    name: Build Windows Host (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build darwinite-host (release)
+        run: cargo build --release -p darwinite-host
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwinite-windows-x86_64
+          path: target/x86_64-pc-windows-gnu/release/darwinite.exe
+
+  build-macos:
+    name: Build macOS Guest Daemon (Universal Bundle)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+
+      - name: Run protocol and guest tests
+        run: cargo test -p darwinite-proto -p darwinite-guest --target aarch64-apple-darwin
+
+      - name: Build darwinite-guest for x86_64-apple-darwin
+        run: cargo build --release -p darwinite-guest --target x86_64-apple-darwin
+
+      - name: Build darwinite-guest for aarch64-apple-darwin
+        run: cargo build --release -p darwinite-guest --target aarch64-apple-darwin
+
+      - name: Assemble universal macOS bundle
+        run: |
+          mkdir -p target/darwinite-macos-universal
+          lipo -create -output target/darwinite-macos-universal/darwinited \
+            target/x86_64-apple-darwin/release/darwinited \
+            target/aarch64-apple-darwin/release/darwinited
+          chmod +x target/darwinite-macos-universal/darwinited
+          cp scripts/install-guest.command target/darwinite-macos-universal/install-guest.command
+          chmod +x target/darwinite-macos-universal/install-guest.command
+          cp com.darwinite.guest.plist target/darwinite-macos-universal/com.darwinite.guest.plist
+          file target/darwinite-macos-universal/darwinited
+
+      - name: Upload macOS universal bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwinite-macos-universal
+          path: target/darwinite-macos-universal
