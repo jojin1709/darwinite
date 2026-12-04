@@ -4,9 +4,9 @@
 
 <h1 align="center">darwinite</h1>
 
-<p align="center"><em>Zero-overhead host-to-guest bridge for WSM (Windows Subsystem for macOS).</em></p>
+<p align="center"><em>100% standalone pure-Rust macOS runtime, desktop control center, and hardened host-to-guest bridge for Windows.</em></p>
 
-<p align="center"><em>A 100% pure-Rust Windows Desktop GUI (<code>eframe</code>/<code>egui</code>), CLI, and macOS guest daemon bringing native path translation, shell execution, GPU diagnostics, WSM auto-updates, and macOS menu bar control to Windows.</em></p>
+<p align="center"><em>Provisions QEMU, OpenCore UEFI (<code>Lilu</code> + <code>VirtualSMC</code>), and official Apple macOS Recovery directly in pure Rust—zero external WSM <code>.exe</code> installers, zero Electron/WebView2 overhead.</em></p>
 
 <p align="center">
   <a href="https://github.com/jojin1709/darwinite/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/jojin1709/darwinite/build.yml?branch=main&style=flat-square&label=build" alt="Build"></a>
@@ -18,7 +18,7 @@
   <a href="https://github.com/sponsors/jojin1709"><img src="https://img.shields.io/github/sponsors/jojin1709?style=social&label=Sponsor" alt="GitHub Sponsors"></a>
 </p>
 
-<p align="center">Pure Rust · Zero Electron / WebView2 overhead · Dual-Transport IPC (TCP + Shared Folder) · WSM 0.2.4 Ready</p>
+<p align="center">Pure Rust · Zero External WSM .exe · Dual-Transport IPC (TCP + Shared Folder) · WHPX Accelerated</p>
 
 <p align="center">
   <a href="https://github.com/jojin1709/darwinite/actions/workflows/build.yml">Builds</a> ·
@@ -37,8 +37,9 @@
 - **Dual-Transport IPC (`auto`)** — Tries TCP (`127.0.0.1:49221`, `300ms` timeout) first and automatically falls back to zero-config shared-folder file-drop IPC (`%USERPROFILE%\.darwinite\ipc\` ↔ `~/Windows/C/Users/*/.darwinite/ipc/`) when port forwarding isn't configured.
 - **Solves WSM's Missing Menu Bar** — Inspects the active macOS app's top menu bar (`darwinite menu`) and triggers any menu item (`darwinite click-menu`) using native `osascript` System Events.
 - **Seamless Windows ↔ macOS File Bridge** — Converts Windows paths (including `\\?\` extended-length prefixes) into `~/Windows/<Drive>/...` and opens Windows files directly in their default macOS apps.
-- **Built-In WSM Self-Updater** — Checks `mxhm11cr/WSM` on GitHub for new `WSM-Setup-*.exe` releases and downloads/launches the installer (`darwinite update-wsm --install`).
-- **Native Desktop GUI (`darwinite-gui.exe`)** — Modern dark-slate `eframe`/`egui` control center with live WSM/macOS status badges, quick app launcher, menu bar mirror, GPU console, `0%–100%` streaming **macOS Runtime Provisioner** (`--auto-init`), built-in **Darwinite Self-Updater**, and **Credits / Privacy / Terms / Security** views.
+- **WSM Security Shield (`wsm-daemon.exe`)** — Replaces unauthenticated local APIs with a token-locked `127.0.0.1` HTTP daemon (zero wildcard CORS, strict `Host` validation, NTFS ACL lockdown via `icacls`) and token-authenticated TCP IPC.
+- **VM Hardware Settings** — Configure **CPU Cores (2–16)**, **RAM (4–32 GB)**, and **WHPX Hardware Acceleration** (with automatic TCG fallback) directly in `darwinite-gui` (`%USERPROFILE%\.darwinite\vm_config.json`).
+- **Native Desktop GUI (`darwinite-gui.exe`)** — Modern dark-slate `eframe`/`egui` control center with live runtime/guest status badges, quick app launcher, menu bar mirror, GPU console, `0%–100%` streaming **macOS Runtime Provisioner** (`--auto-init`), built-in **Darwinite Self-Updater**, and **Credits / Privacy / Terms / Security** views.
 - **One-Click Installers** — `darwinite-Setup.exe` (Inno Setup with optional post-install `--auto-init`), [install-host.ps1](scripts/install-host.ps1) for Windows, and [install-guest.command](scripts/install-guest.command) LaunchAgent bundle for macOS.
 
 ---
@@ -51,7 +52,7 @@ flowchart LR
     CLI -.->|"Fallback: Shared Folder IPC"| DAEMON
     PROTO["darwinite-proto (JSON Protocol)"] --> CLI
     PROTO --> DAEMON
-    DAEMON -->|"open / zsh / osascript"| MAC["macOS Guest (WSM 0.2.4)"]
+    DAEMON -->|"open / zsh / osascript"| MAC["macOS Guest (QEMU + OpenCore)"]
 ```
 
 | Crate | Responsibility |
@@ -69,11 +70,11 @@ flowchart LR
 
 ---
 
-## WSM 0.2.4 Quick Setup (All-in-One Workflow)
+## Quick Setup (100% Standalone Workflow)
 
 ### 1. Install `darwinite` on Windows (Host)
 
-Download **`darwinite-Setup.exe`** (Inno Setup installer, automatically adds `darwinite` to your User `PATH`) or **`darwinite-windows-x86_64.zip`** from **[GitHub Releases](https://github.com/jojin1709/darwinite/releases/latest)**.
+Download **`darwinite-Setup.exe`** (Inno Setup installer — includes `darwinite-gui.exe`, `darwinite.exe`, `wsm-daemon.exe`, and optional post-install `--auto-init`) or **`darwinite-windows-x86_64.zip`** from **[GitHub Releases](https://github.com/jojin1709/darwinite/releases/latest)**.
 
 Or build from source with the one-click PowerShell installer:
 
@@ -81,25 +82,27 @@ Or build from source with the one-click PowerShell installer:
 .\scripts\install-host.ps1
 ```
 
-### 2. Bootstrap & Control WSM with `darwinite`
+### 2. Provision & Control macOS with `darwinite`
+
+In **`darwinite-gui.exe`**, click **Download & Install macOS Runtime** (runs `[1/3] QEMU`, `[2/3] OpenCore + Lilu/VirtualSMC UEFI`, `[3/3] Official Apple macOS Recovery`), select your **CPU Cores**, **RAM**, and **WHPX Acceleration**, and click **Start Runtime**. Or use the CLI:
 
 ```powershell
-# 1. Auto-check/install WSM, create IPC folders, and verify guest status
+# 1. Provision QEMU + OpenCore + Apple macOS Recovery into %LOCALAPPDATA%\darwinite\runtime\
 darwinite init
 
-# 2. Launch WSM in the background and wait until darwinited responds
+# 2. Boot QEMU (WHPX) + wsm-daemon + wsm-webdav and wait until darwinited responds
 darwinite start
 
-# 3. Gracefully stop all WSM/QEMU processes to free RAM when done
+# 3. Gracefully stop QEMU, wsm-daemon, and WebDAV to free RAM when done
 darwinite stop
 ```
 
 ### 3. Activate `darwinited` on macOS (First Time Only)
 
-1. Download the **`darwinite-macos-universal`** bundle from [GitHub Actions](https://github.com/jojin1709/darwinite/actions/workflows/build.yml) (containing `darwinited`, `install-guest.command`, and `com.darwinite.guest.plist`) and extract it to a Windows folder (e.g., `C:\Users\<YourName>\Downloads\darwinite-macos-universal`).
-2. Inside WSM 0.2.4, open **System Apps → Finder**, navigate to `~/Windows/C/Users/<YourName>/Downloads/darwinite-macos-universal`, and **double-click `install-guest.command`**.
+1. Download the **`darwinite-macos-universal`** bundle from [GitHub Releases](https://github.com/jojin1709/darwinite/releases/latest) (containing `darwinited`, `install-guest.command`, and `com.darwinite.guest.plist`) and extract it to a Windows folder (e.g., `C:\Users\<YourName>\Downloads\darwinite-macos-universal`).
+2. Inside macOS **Finder**, navigate to the shared folder under `~/Windows/C/Users/<YourName>/Downloads/darwinite-macos-universal` and **double-click `install-guest.command`**.
    - Installs `darwinited` to `/usr/local/bin/darwinited`, installs `com.darwinite.guest.plist` into `~/Library/LaunchAgents/`, and starts the service via `launchctl bootstrap`.
-3. Open **System Apps → System Settings → Privacy & Security → Accessibility** and grant Accessibility permission to `/usr/local/bin/darwinited` so `darwinite menu` and `darwinite click-menu` work.
+3. Open **System Settings → Privacy & Security → Accessibility** and grant Accessibility permission to `/usr/local/bin/darwinited` so `darwinite menu` and `darwinite click-menu` work.
 
 ---
 
@@ -108,9 +111,9 @@ darwinite stop
 | Command | Description | Example |
 | --- | --- | --- |
 | `init` | Provision standalone QEMU + OpenCore + Apple macOS Recovery into `%LOCALAPPDATA%\darwinite\runtime\`, initialize IPC, and check `darwinited` | `darwinite init` |
-| `start` | Launch WSM in the background and poll until `darwinited` responds to `Ping` | `darwinite start` |
-| `stop` | Gracefully terminate running WSM/QEMU processes to free RAM | `darwinite stop` |
-| `status` | Inspect WSM/QEMU processes (`sysinfo`), ping `darwinited`, show active transport, and check WSM updates | `darwinite status` |
+| `start` | Boot standalone QEMU (WHPX) + `wsm-daemon` + `wsm-webdav` and poll `darwinited` | `darwinite start` |
+| `stop` | Gracefully terminate running QEMU, `wsm-daemon`, and WebDAV processes to free RAM | `darwinite stop` |
+| `status` | Inspect running VM/daemon processes (`sysinfo`), ping `darwinited`, and show active transport | `darwinite status` |
 | `path` | Translate a Windows path (stripping `\\?\`) to `~/Windows/<Drive>/...` | `darwinite path C:\Users\Name\file.txt` |
 | `run` | Launch a macOS application by name (`open -a`) | `darwinite run Safari` |
 | `open` | Open a Windows file in its default macOS application | `darwinite open C:\Users\Name\doc.pdf` |
