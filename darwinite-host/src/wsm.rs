@@ -303,6 +303,7 @@ pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
                 start_background_webdav();
                 let hw = VmHardwareConfig::load_or_default();
                 let mut vm_cfg = paths.to_vm_config_with_hw(&hw);
+                let log_path = paths.root.join("qemu_last.log");
                 println!(
                     "Booting standalone QEMU macOS VM ({} vCPU, {} GB RAM, WHPX={}): {}",
                     vm_cfg.cpu_cores,
@@ -310,14 +311,45 @@ pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
                     vm_cfg.enable_whpx,
                     paths.qemu_exe().display()
                 );
-                if let Err(err) = wsm_vm::spawn_qemu(&vm_cfg) {
-                    if vm_cfg.enable_whpx {
-                        eprintln!("WHPX boot failed ({err}); falling back to TCG...");
+
+                let mut child = match wsm_vm::spawn_qemu_with_log(&vm_cfg, Some(&log_path)) {
+                    Ok(c) => c,
+                    Err(err) if vm_cfg.enable_whpx => {
+                        eprintln!("WHPX spawn failed ({err}); falling back to TCG...");
                         vm_cfg.enable_whpx = false;
-                        let _child = wsm_vm::spawn_qemu(&vm_cfg)
-                            .map_err(|e| anyhow::anyhow!("failed to spawn QEMU: {e}"))?;
+                        wsm_vm::spawn_qemu_with_log(&vm_cfg, Some(&log_path))
+                            .map_err(|e| anyhow::anyhow!("failed to spawn QEMU: {e}"))?
+                    }
+                    Err(err) => return Err(anyhow::anyhow!("failed to spawn QEMU: {err}")),
+                };
+
+                // Wait 1.5s to catch immediate QEMU startup failures (e.g. WHPX disabled).
+                thread::sleep(Duration::from_millis(1500));
+                if let Ok(Some(status)) = child.try_wait() {
+                    let first_err = fs::read_to_string(&log_path).unwrap_or_default();
+                    if vm_cfg.enable_whpx {
+                        eprintln!(
+                            "QEMU exited early with WHPX ({status}); retrying with TCG fallback..."
+                        );
+                        vm_cfg.enable_whpx = false;
+                        let mut retry_child =
+                            wsm_vm::spawn_qemu_with_log(&vm_cfg, Some(&log_path))
+                                .map_err(|e| anyhow::anyhow!("failed to spawn QEMU (TCG): {e}"))?;
+                        thread::sleep(Duration::from_millis(1500));
+                        if let Ok(Some(retry_status)) = retry_child.try_wait() {
+                            let retry_err = fs::read_to_string(&log_path).unwrap_or_default();
+                            anyhow::bail!(
+                                "QEMU exited early ({retry_status}). Log ({}): {}",
+                                log_path.display(),
+                                retry_err.trim()
+                            );
+                        }
                     } else {
-                        return Err(anyhow::anyhow!("failed to spawn QEMU: {err}"));
+                        anyhow::bail!(
+                            "QEMU exited early ({status}). Log ({}): {}",
+                            log_path.display(),
+                            first_err.trim()
+                        );
                     }
                 }
             } else if find_hardened_wsm_daemon().is_none() {
@@ -384,6 +416,11 @@ pub fn cmd_start(addr: &str, transport: TransportMode) -> Result<()> {
     let msg = start_wsm(addr, transport)?;
     println!("{msg}");
     Ok(())
+}
+
+/// Alias for `cmd_stop()` used by GUI shutdown hooks.
+pub fn stop_wsm() -> Result<()> {
+    cmd_stop()
 }
 
 /// Gracefully terminate running WSM/QEMU processes and WebDAV server to free RAM (`darwinite stop`).

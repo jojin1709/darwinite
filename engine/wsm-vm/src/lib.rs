@@ -232,12 +232,30 @@ pub fn build_qemu_args(cfg: &VmConfig) -> Result<Vec<String>, VmError> {
 /// setting `current_dir` and prepending QEMU + DLL directories to `PATH` so Windows
 /// resolves `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `SDL2.dll` cleanly.
 pub fn spawn_qemu(cfg: &VmConfig) -> Result<Child, VmError> {
+    spawn_qemu_with_log(cfg, None)
+}
+
+/// Spawns QEMU and optionally redirects `stderr` to `stderr_log` for diagnostics.
+pub fn spawn_qemu_with_log(
+    cfg: &VmConfig,
+    stderr_log: Option<&std::path::Path>,
+) -> Result<Child, VmError> {
     let args = build_qemu_args(cfg)?;
     let mut cmd = Command::new(&cfg.qemu_binary);
+    let stderr_stdio = match stderr_log {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            Stdio::from(fs::File::create(path)?)
+        }
+        None => Stdio::piped(),
+    };
+
     cmd.args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio);
 
     if let Some(qemu_dir) = cfg.qemu_binary.parent() {
         if qemu_dir.is_dir() {

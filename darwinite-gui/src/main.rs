@@ -556,7 +556,16 @@ impl DarwiniteApp {
 }
 
 impl eframe::App for DarwiniteApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.download_cancel.store(true, Ordering::Relaxed);
+        let _ = wsm::stop_wsm();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.download_cancel.store(true, Ordering::Relaxed);
+            let _ = wsm::stop_wsm();
+        }
         self.drain_events();
 
         if self.last_refresh.elapsed() >= AUTO_REFRESH_INTERVAL {
