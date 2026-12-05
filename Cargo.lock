@@ -931,7 +931,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "darwinite-guest"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "darwinite-proto",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-gui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "darwinite-host",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-host"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "darwinite-proto"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4365,7 +4365,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wsm-bridge"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "wsm-proto",
  "wsm-security",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "wsm-daemon"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "wsm-proto",
  "wsm-security",
@@ -4383,26 +4383,27 @@ dependencies = [
 
 [[package]]
 name = "wsm-proto"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "wsm-security"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "wsm-vm"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "serde",
  "serde_json",
  "ureq",
+ "windows-sys 0.59.0",
  "zip",
 ]
 
 [[package]]
 name = "wsm-webdav"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "wsm-security",
 ]

@@ -264,47 +264,65 @@ where
         }
     }
 
-    on_progress(ProvisionProgress {
-        step: 1,
-        total_steps: 3,
-        stage: "QEMU Engine",
-        downloaded: 0,
-        total: None,
-        percent: 0.0,
-        message: "[1/3] Querying latest Windows QEMU release...".to_string(),
-    });
+    // Reuse a previously downloaded qemu-w64-setup-*.exe in qemu_dir if present.
+    let installer_path = if let Some(cached) = find_cached_qemu_installer(&paths.qemu_dir) {
+        on_progress(ProvisionProgress {
+            step: 1,
+            total_steps: 3,
+            stage: "QEMU Engine",
+            downloaded: 0,
+            total: None,
+            percent: 90.0,
+            message: format!(
+                "[1/3] Reusing cached {}...",
+                cached.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        });
+        cached
+    } else {
+        on_progress(ProvisionProgress {
+            step: 1,
+            total_steps: 3,
+            stage: "QEMU Engine",
+            downloaded: 0,
+            total: None,
+            percent: 0.0,
+            message: "[1/3] Querying latest Windows QEMU release...".to_string(),
+        });
 
-    let agent = http_agent(Duration::from_secs(15));
-    let html = agent
-        .get(QEMU_W64_INDEX_URL)
-        .set("User-Agent", USER_AGENT)
-        .call()
-        .context("failed to query qemu.weilnetz.de/w64/")?
-        .into_string()
-        .context("failed to read QEMU directory listing")?;
+        let agent = http_agent(Duration::from_secs(15));
+        let html = agent
+            .get(QEMU_W64_INDEX_URL)
+            .set("User-Agent", USER_AGENT)
+            .call()
+            .context("failed to query qemu.weilnetz.de/w64/")?
+            .into_string()
+            .context("failed to read QEMU directory listing")?;
 
-    let exe_name = parse_qemu_directory_latest_exe(&html)
-        .context("could not find qemu-w64-setup-*.exe in directory listing")?;
-    let download_url = format!("{QEMU_W64_INDEX_URL}{exe_name}");
-    let installer_path = paths.qemu_dir.join(&exe_name);
+        let exe_name = parse_qemu_directory_latest_exe(&html)
+            .context("could not find qemu-w64-setup-*.exe in directory listing")?;
+        let download_url = format!("{QEMU_W64_INDEX_URL}{exe_name}");
+        let dest = paths.qemu_dir.join(&exe_name);
 
-    stream_download_to_file(
-        &download_url,
-        &installer_path,
-        None,
-        Some(cancel_flag),
-        |downloaded, total, percent| {
-            on_progress(ProvisionProgress {
-                step: 1,
-                total_steps: 3,
-                stage: "QEMU Engine",
-                downloaded,
-                total,
-                percent,
-                message: format!("[1/3] Downloading {exe_name}..."),
-            });
-        },
-    )?;
+        stream_download_to_file(
+            &download_url,
+            &dest,
+            None,
+            Some(cancel_flag),
+            |downloaded, total, percent| {
+                on_progress(ProvisionProgress {
+                    step: 1,
+                    total_steps: 3,
+                    stage: "QEMU Engine",
+                    downloaded,
+                    total,
+                    percent,
+                    message: format!("[1/3] Downloading {exe_name}..."),
+                });
+            },
+        )?;
+        dest
+    };
 
     on_progress(ProvisionProgress {
         step: 1,
@@ -316,19 +334,108 @@ where
         message: "[1/3] Extracting QEMU into runtime/qemu...".to_string(),
     });
 
-    let mut cmd = Command::new(&installer_path);
-    cmd.args(["/S", &format!("/D={}", paths.qemu_dir.display())]);
-    hide_console_window(&mut cmd);
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to run QEMU installer {}", installer_path.display()))?;
-    let _ = fs::remove_file(&installer_path);
-
-    if !status.success() || !paths.qemu_exe().is_file() {
-        bail!("QEMU installation did not produce {}", paths.qemu_exe().display());
+    if !try_extract_qemu_with_7zip(&installer_path, &paths.qemu_dir) {
+        run_elevated_qemu_installer(&installer_path, &paths.qemu_dir)?;
     }
 
+    if !paths.qemu_exe().is_file() {
+        bail!("QEMU installation did not produce {}", paths.qemu_exe().display());
+    }
+    let _ = fs::remove_file(&installer_path);
+
     Ok(())
+}
+
+fn find_cached_qemu_installer(qemu_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(qemu_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("qemu-w64-setup-") && name.ends_with(".exe") {
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > 10_000_000 {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_extract_qemu_with_7zip(installer: &Path, qemu_dir: &Path) -> bool {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        PathBuf::from("7z"),
+    ];
+    for bin in candidates {
+        if bin.is_absolute() && !bin.is_file() {
+            continue;
+        }
+        let mut cmd = Command::new(&bin);
+        cmd.arg("x")
+            .arg(installer)
+            .arg(format!("-o{}", qemu_dir.display()))
+            .arg("-y");
+        hide_console_window(&mut cmd);
+        if let Ok(status) = cmd.status() {
+            if status.success() && qemu_dir.join("qemu-system-x86_64.exe").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run_elevated_qemu_installer(installer: &Path, qemu_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+
+        fn to_wide(s: &OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        let verb = to_wide(OsStr::new("runas"));
+        let file = to_wide(installer.as_os_str());
+        let params_str = format!("/S /D={}", qemu_dir.display());
+        let params = to_wide(OsStr::new(&params_str));
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = 0; // SW_HIDE
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("failed to elevate QEMU installer {}", installer.display()));
+        }
+
+        if !sei.hProcess.is_null() {
+            unsafe {
+                WaitForSingleObject(sei.hProcess, INFINITE);
+                CloseHandle(sei.hProcess);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (installer, qemu_dir);
+        bail!("Windows QEMU installer can only run on Windows")
+    }
 }
 
 fn provision_firmware<F>(
