@@ -83,11 +83,18 @@ impl RuntimePaths {
     }
 
     /// Flatten any `.dll` files from subdirectories of `qemu_dir` into `qemu_exe().parent()`
-    /// if they are missing next to `qemu-system-x86_64.exe`.
+    /// if they are missing next to `qemu-system-x86_64.exe`. If `libssl-3-x64.dll` is still
+    /// missing and a cached `qemu-w64-setup-*.exe` exists, run the elevated NSIS installer.
     pub fn ensure_qemu_dlls(&self) {
         let exe = self.qemu_exe();
         if let Some(target_dir) = exe.parent() {
             let _ = flatten_missing_qemu_dlls(&self.qemu_dir, target_dir, 3);
+            if !target_dir.join("libssl-3-x64.dll").is_file() {
+                if let Some(cached) = find_cached_qemu_installer(&self.qemu_dir) {
+                    let _ = run_elevated_qemu_installer(&cached, &self.qemu_dir);
+                    let _ = flatten_missing_qemu_dlls(&self.qemu_dir, target_dir, 3);
+                }
+            }
         }
     }
 
@@ -248,7 +255,10 @@ fn provision_qemu<F>(
 where
     F: FnMut(ProvisionProgress),
 {
-    if paths.qemu_exe().is_file() && paths.qemu_img_exe().is_file() {
+    if paths.qemu_exe().is_file()
+        && paths.qemu_img_exe().is_file()
+        && paths.qemu_dir.join("libssl-3-x64.dll").is_file()
+    {
         on_progress(ProvisionProgress {
             step: 1,
             total_steps: 3,
@@ -448,8 +458,13 @@ fn try_extract_qemu_with_7zip(installer: &Path, qemu_dir: &Path) -> bool {
             .arg("-y");
         hide_console_window(&mut cmd);
         if let Ok(status) = cmd.status() {
-            if status.success() && qemu_dir.join("qemu-system-x86_64.exe").is_file() {
-                return true;
+            if status.success() {
+                let _ = flatten_missing_qemu_dlls(qemu_dir, qemu_dir, 3);
+                if qemu_dir.join("qemu-system-x86_64.exe").is_file()
+                    && qemu_dir.join("libssl-3-x64.dll").is_file()
+                {
+                    return true;
+                }
             }
         }
     }
