@@ -574,7 +574,7 @@ impl eframe::App for DarwiniteApp {
                     concat!("v", env!("CARGO_PKG_VERSION")),
                     egui::Color32::from_rgb(38, 84, 124),
                 );
-                ui.label(egui::RichText::new("WSM Host-to-Guest Control Center").weak());
+                ui.label(egui::RichText::new("Pure-Rust macOS Control Center").weak());
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
@@ -1483,8 +1483,8 @@ impl DarwiniteApp {
                         });
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Special Thanks:").strong());
-                        ui.label("- mxhm11cr — creator of WSM (Windows Subsystem for macOS)");
-                        ui.label("- Rust & Ferris the Crab community");
+                        ui.label("- Concept inspired by WSM; independent pure-Rust project by JOJIN JOHN");
+                        ui.label("- Rust & Ferris the Crab community, Acidanthera (OpenCore / Lilu / VirtualSMC), and QEMU");
                         ui.label("- Open-source crates: eframe / egui, clap, sysinfo, ureq, rfd, serde, image, getrandom");
                     }
                     InfoModal::Privacy => {
@@ -1610,7 +1610,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Darwinite — WSM Control Center",
+        "Darwinite — Pure-Rust macOS Control Center",
         options,
         Box::new(move |cc| Ok(Box::new(DarwiniteApp::new(cc, auto_init)))),
     )

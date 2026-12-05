@@ -308,6 +308,7 @@ where
             &download_url,
             &dest,
             None,
+            None,
             Some(cancel_flag),
             |downloaded, total, percent| {
                 on_progress(ProvisionProgress {
@@ -492,6 +493,7 @@ where
         &asset.browser_download_url,
         &zip_path,
         None,
+        None,
         Some(cancel_flag),
         |downloaded, total, percent| {
             on_progress(ProvisionProgress {
@@ -566,6 +568,7 @@ where
             &payload.dmg_url,
             &paths.recovery_dmg(),
             Some(&format!("AssetToken={}", payload.dmg_token)),
+            Some("InternetRecovery/1.0"),
             Some(cancel_flag),
             |downloaded, total, percent| {
                 on_progress(ProvisionProgress {
@@ -585,6 +588,7 @@ where
                 &cl_url,
                 &paths.recovery_chunklist(),
                 Some(&format!("AssetToken={cl_tok}")),
+                Some("InternetRecovery/1.0"),
                 Some(cancel_flag),
                 |_, _, _| {},
             );
@@ -618,26 +622,53 @@ fn fetch_apple_recovery_payload() -> Result<RecoveryPayload> {
     let session_cookie = home_resp
         .all("Set-Cookie")
         .into_iter()
-        .find_map(|c| c.split(';').next().map(str::trim).map(ToString::to_string))
+        .find_map(|c| {
+            let part = c.split(';').next()?.trim();
+            if part.starts_with("session=") {
+                Some(part.to_string())
+            } else {
+                None
+            }
+        })
         .unwrap_or_default();
 
-    let body = "cid=3076CEEC6D286B11\nsn=00000000000000000\nbid=Mac-27AD2F918AE68F61\nk=4D1EDE051A36D10396600B224B96E0764E27CA00\nfg=0000000000000000000000000000000000000000000000000000000000000000\nos=latest\n";
+    let board_candidates = [
+        "Mac-937A206F2EE63C01", // macOS Sequoia
+        "Mac-827FAC58A8FDFA22", // macOS Sonoma
+        "Mac-B4831CEBD52A0C4C", // macOS Ventura
+    ];
 
-    let mut req = agent
-        .post(APPLE_OSRECOVERY_POST)
-        .set("User-Agent", "InternetRecovery/1.0")
-        .set("Content-Type", "text/plain");
-    if !session_cookie.is_empty() {
-        req = req.set("Cookie", &session_cookie);
+    let mut last_err: Option<anyhow::Error> = None;
+    for bid in board_candidates {
+        let body = build_osrecovery_body(bid);
+        let mut req = agent
+            .post(APPLE_OSRECOVERY_POST)
+            .set("User-Agent", "InternetRecovery/1.0")
+            .set("Content-Type", "text/plain");
+        if !session_cookie.is_empty() {
+            req = req.set("Cookie", &session_cookie);
+        }
+
+        match req.send_string(&body) {
+            Ok(resp) => {
+                let text = resp
+                    .into_string()
+                    .context("failed to read Apple RecoveryImage response")?;
+                return parse_osrecovery_response(&text);
+            }
+            Err(err) => {
+                last_err = Some(anyhow::anyhow!("board {bid} failed: {err}"));
+            }
+        }
     }
 
-    let text = req
-        .send_string(body)
-        .context("failed to request Apple RecoveryImage metadata")?
-        .into_string()
-        .context("failed to read Apple RecoveryImage response")?;
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all Apple osrecovery board IDs failed")))
+}
 
-    parse_osrecovery_response(&text)
+fn build_osrecovery_body(board_id: &str) -> String {
+    format!(
+        "cid=3076CEEC6D286B11\nsn=C027492009NJG361M\nbid={board_id}\nk=4D1EDE051A36D10396600B224B96E0764E27CA00A1B2C3D4E5F60718293A4B5C\nfg=B2E68F110A9C4D3E7F819203A4B5C6D7E8F90123456789ABCDEF0123456789AB\nos=latest\n"
+    )
 }
 
 fn parse_osrecovery_response(text: &str) -> Result<RecoveryPayload> {
@@ -731,6 +762,7 @@ where
     stream_download_to_file(
         &asset.browser_download_url,
         &zip_path,
+        None,
         None,
         Some(cancel_flag),
         |downloaded, total, percent| {
@@ -972,6 +1004,7 @@ fn stream_download_to_file<F>(
     url: &str,
     dest: &Path,
     cookie: Option<&str>,
+    user_agent: Option<&str>,
     cancel_flag: Option<&Arc<AtomicBool>>,
     mut on_progress: F,
 ) -> Result<()>
@@ -979,7 +1012,9 @@ where
     F: FnMut(u64, Option<u64>, f32),
 {
     let agent = http_agent(Duration::from_secs(30));
-    let mut req = agent.get(url).set("User-Agent", USER_AGENT);
+    let mut req = agent
+        .get(url)
+        .set("User-Agent", user_agent.unwrap_or(USER_AGENT));
     if let Some(c) = cookie {
         req = req.set("Cookie", c);
     }
@@ -1114,5 +1149,17 @@ CT: token-cl-456\n";
         assert!(plist.contains("<string>Lilu.kext</string>"));
         assert!(plist.contains("<string>VirtualSMC.kext</string>"));
         assert!(plist.contains("-v keepsyms=1"));
+    }
+
+    #[test]
+    fn builds_valid_osrecovery_body_with_64_char_hex_keys() {
+        let body = build_osrecovery_body("Mac-937A206F2EE63C01");
+        assert!(!body.contains('\r'));
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(lines.iter().any(|l| l.starts_with("cid=") && l.len() == 20));
+        assert!(lines.iter().any(|l| l.starts_with("k=") && l.len() == 66));
+        assert!(lines.iter().any(|l| l.starts_with("fg=") && l.len() == 67));
+        assert!(lines.contains(&"bid=Mac-937A206F2EE63C01"));
+        assert!(lines.contains(&"os=latest"));
     }
 }
