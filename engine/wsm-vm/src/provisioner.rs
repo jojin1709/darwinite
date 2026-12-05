@@ -67,11 +67,28 @@ impl RuntimePaths {
     }
 
     pub fn qemu_exe(&self) -> PathBuf {
-        self.qemu_dir.join("qemu-system-x86_64.exe")
+        let direct = self.qemu_dir.join("qemu-system-x86_64.exe");
+        if direct.is_file() {
+            return direct;
+        }
+        find_file_recursive(&self.qemu_dir, "qemu-system-x86_64.exe", 3).unwrap_or(direct)
     }
 
     pub fn qemu_img_exe(&self) -> PathBuf {
-        self.qemu_dir.join("qemu-img.exe")
+        let direct = self.qemu_dir.join("qemu-img.exe");
+        if direct.is_file() {
+            return direct;
+        }
+        find_file_recursive(&self.qemu_dir, "qemu-img.exe", 3).unwrap_or(direct)
+    }
+
+    /// Flatten any `.dll` files from subdirectories of `qemu_dir` into `qemu_exe().parent()`
+    /// if they are missing next to `qemu-system-x86_64.exe`.
+    pub fn ensure_qemu_dlls(&self) {
+        let exe = self.qemu_exe();
+        if let Some(target_dir) = exe.parent() {
+            let _ = flatten_missing_qemu_dlls(&self.qemu_dir, target_dir, 3);
+        }
     }
 
     pub fn ovmf_code(&self) -> PathBuf {
@@ -342,8 +359,56 @@ where
     if !paths.qemu_exe().is_file() {
         bail!("QEMU installation did not produce {}", paths.qemu_exe().display());
     }
+    paths.ensure_qemu_dlls();
     let _ = fs::remove_file(&installer_path);
 
+    Ok(())
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str, depth: u8) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(target_name)
+        {
+            return Some(path);
+        } else if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn flatten_missing_qemu_dlls(src_dir: &Path, target_dir: &Path, depth: u8) -> Result<()> {
+    if depth == 0 || !src_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src_dir)?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            flatten_missing_qemu_dlls(&path, target_dir, depth - 1)?;
+        } else if path.is_file() {
+            let is_dll = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("dll"))
+                .unwrap_or(false);
+            if is_dll {
+                let dst = target_dir.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = fs::copy(&path, &dst);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1161,5 +1226,23 @@ CT: token-cl-456\n";
         assert!(lines.iter().any(|l| l.starts_with("fg=") && l.len() == 67));
         assert!(lines.contains(&"bid=Mac-937A206F2EE63C01"));
         assert!(lines.contains(&"os=latest"));
+    }
+
+    #[test]
+    fn flattens_nested_qemu_dlls_into_exe_dir() {
+        let base = env::temp_dir().join(format!("darwinite_dll_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let paths = RuntimePaths::for_root(base.clone());
+        paths.ensure_dirs().unwrap();
+
+        let nested = paths.qemu_dir.join("bin");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(paths.qemu_dir.join("qemu-system-x86_64.exe"), b"exe").unwrap();
+        fs::write(nested.join("libssl-3-x64.dll"), b"ssl").unwrap();
+
+        paths.ensure_qemu_dlls();
+        assert!(paths.qemu_dir.join("libssl-3-x64.dll").is_file());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

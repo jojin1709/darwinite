@@ -299,6 +299,7 @@ pub fn start_wsm(addr: &str, transport: TransportMode) -> Result<String> {
 
         if let Ok(paths) = RuntimePaths::default_paths() {
             if paths.is_ready() {
+                paths.ensure_qemu_dlls();
                 start_background_webdav();
                 let hw = VmHardwareConfig::load_or_default();
                 let mut vm_cfg = paths.to_vm_config_with_hw(&hw);

@@ -228,16 +228,44 @@ pub fn build_qemu_args(cfg: &VmConfig) -> Result<Vec<String>, VmError> {
     Ok(args)
 }
 
-/// Spawns QEMU directly via `Command::new` (never `cmd.exe` or concatenated strings).
+/// Spawns QEMU directly via `Command::new` (never `cmd.exe` or concatenated strings),
+/// setting `current_dir` and prepending QEMU + DLL directories to `PATH` so Windows
+/// resolves `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `SDL2.dll` cleanly.
 pub fn spawn_qemu(cfg: &VmConfig) -> Result<Child, VmError> {
     let args = build_qemu_args(cfg)?;
-    let child = Command::new(&cfg.qemu_binary)
-        .args(&args)
+    let mut cmd = Command::new(&cfg.qemu_binary);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+
+    if let Some(qemu_dir) = cfg.qemu_binary.parent() {
+        if qemu_dir.is_dir() {
+            cmd.current_dir(qemu_dir);
+            if let Some(path_val) = build_qemu_path_env(qemu_dir) {
+                cmd.env("PATH", path_val);
+            }
+        }
+    }
+
+    let child = cmd.spawn()?;
     Ok(child)
+}
+
+fn build_qemu_path_env(qemu_dir: &std::path::Path) -> Option<std::ffi::OsString> {
+    let mut dirs = vec![qemu_dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(qemu_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(existing) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&existing));
+    }
+    env::join_paths(dirs).ok()
 }
 
 /// Line-framed QMP client that performs `qmp_capabilities`, skips async `event`
