@@ -68,6 +68,12 @@ impl RuntimePaths {
 
     pub fn qemu_exe(&self) -> PathBuf {
         let direct = self.qemu_dir.join("qemu-system-x86_64.exe");
+        if direct.is_file() && self.qemu_dir.join("libssl-3-x64.dll").is_file() {
+            return direct;
+        }
+        if let Some(sys) = find_complete_system_qemu("qemu-system-x86_64.exe") {
+            return sys;
+        }
         if direct.is_file() {
             return direct;
         }
@@ -76,6 +82,12 @@ impl RuntimePaths {
 
     pub fn qemu_img_exe(&self) -> PathBuf {
         let direct = self.qemu_dir.join("qemu-img.exe");
+        if direct.is_file() && self.qemu_dir.join("libssl-3-x64.dll").is_file() {
+            return direct;
+        }
+        if let Some(sys) = find_complete_system_qemu("qemu-img.exe") {
+            return sys;
+        }
         if direct.is_file() {
             return direct;
         }
@@ -84,15 +96,20 @@ impl RuntimePaths {
 
     /// Flatten any `.dll` files from subdirectories of `qemu_dir` into `qemu_exe().parent()`
     /// if they are missing next to `qemu-system-x86_64.exe`. If `libssl-3-x64.dll` is still
-    /// missing and a cached `qemu-w64-setup-*.exe` exists, run the elevated NSIS installer.
+    /// missing from `qemu_dir`, run the elevated NSIS installer or remove the partial exe so
+    /// a complete system QEMU install (`C:\Program Files\qemu`) is used instead.
     pub fn ensure_qemu_dlls(&self) {
-        let exe = self.qemu_exe();
-        if let Some(target_dir) = exe.parent() {
-            let _ = flatten_missing_qemu_dlls(&self.qemu_dir, target_dir, 3);
-            if !target_dir.join("libssl-3-x64.dll").is_file() {
+        let local_exe = self.qemu_dir.join("qemu-system-x86_64.exe");
+        if local_exe.is_file() {
+            let _ = flatten_missing_qemu_dlls(&self.qemu_dir, &self.qemu_dir, 3);
+            if !self.qemu_dir.join("libssl-3-x64.dll").is_file() {
                 if let Some(cached) = find_cached_qemu_installer(&self.qemu_dir) {
                     let _ = run_elevated_qemu_installer(&cached, &self.qemu_dir);
-                    let _ = flatten_missing_qemu_dlls(&self.qemu_dir, target_dir, 3);
+                    let _ = flatten_missing_qemu_dlls(&self.qemu_dir, &self.qemu_dir, 3);
+                }
+                // If still incomplete, remove partial exe so `qemu_exe()` resolves system QEMU cleanly.
+                if !self.qemu_dir.join("libssl-3-x64.dll").is_file() {
+                    let _ = fs::remove_file(&local_exe);
                 }
             }
         }
@@ -255,20 +272,23 @@ fn provision_qemu<F>(
 where
     F: FnMut(ProvisionProgress),
 {
-    if paths.qemu_exe().is_file()
-        && paths.qemu_img_exe().is_file()
-        && paths.qemu_dir.join("libssl-3-x64.dll").is_file()
-    {
-        on_progress(ProvisionProgress {
-            step: 1,
-            total_steps: 3,
-            stage: "QEMU Engine",
-            downloaded: 0,
-            total: None,
-            percent: 100.0,
-            message: "[1/3] QEMU already present".to_string(),
-        });
-        return Ok(());
+    if paths.qemu_exe().is_file() && paths.qemu_img_exe().is_file() {
+        let exe_dir = paths.qemu_exe().parent().map(Path::to_path_buf);
+        if exe_dir
+            .as_deref()
+            .is_some_and(|d| d.join("libssl-3-x64.dll").is_file())
+        {
+            on_progress(ProvisionProgress {
+                step: 1,
+                total_steps: 3,
+                stage: "QEMU Engine",
+                downloaded: 0,
+                total: None,
+                percent: 100.0,
+                message: "[1/3] QEMU already present".to_string(),
+            });
+            return Ok(());
+        }
     }
 
     // Reuse an existing system QEMU install if present before downloading.
@@ -465,10 +485,26 @@ fn try_extract_qemu_with_7zip(installer: &Path, qemu_dir: &Path) -> bool {
                 {
                     return true;
                 }
+                // Remove partial 7z extract so NSIS installer or system QEMU takes over cleanly.
+                let _ = fs::remove_file(qemu_dir.join("qemu-system-x86_64.exe"));
             }
         }
     }
     false
+}
+
+fn find_complete_system_qemu(exe_name: &str) -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\qemu"),
+        PathBuf::from(r"C:\Program Files (x86)\qemu"),
+    ];
+    for dir in candidates {
+        let exe = dir.join(exe_name);
+        if exe.is_file() && dir.join("libssl-3-x64.dll").is_file() {
+            return Some(exe);
+        }
+    }
+    None
 }
 
 fn run_elevated_qemu_installer(installer: &Path, qemu_dir: &Path) -> Result<()> {
